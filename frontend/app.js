@@ -2021,7 +2021,7 @@
   function renderLogin() {
     const isStudent = state.loginTab === "STUDENT";
     return `
-      <div class="login-screen">
+      <div class="login-screen oc-think">
         ${renderAtmosphereBackdrop()}
         <div class="login-bg-rings" aria-hidden="true">
           <span class="login-ring login-ring-a"></span>
