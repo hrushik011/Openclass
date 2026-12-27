@@ -370,12 +370,6 @@ class LoginRequest(BaseModel):
     role: Optional[str] = "STUDENT"  # "STUDENT" or "FACULTY"
 
 
-class MicrosoftAuthRequest(BaseModel):
-    email: str
-    name: Optional[str] = None
-    role: Optional[str] = "STUDENT"
-
-
 class TestEmailRequest(BaseModel):
     email: str
     subject: Optional[str] = "Openclass Resend connectivity test"
@@ -397,25 +391,6 @@ def login(payload: LoginRequest):
             detail="Email and password are required.",
         )
     return authenticate_user(payload.email, payload.password, payload.role)
-
-
-@app.post("/api/auth/microsoft")
-def microsoft_sso(payload: MicrosoftAuthRequest):
-    """
-    Microsoft Outlook / Office 365 OIDC authentication.
-    Parses user institutional claims and provisions or routes them.
-    """
-    if not payload.email:
-        raise HTTPException(status_code=400, detail="Microsoft email is required.")
-    name = payload.name or payload.email.split("@")[0].replace(".", " ").title()
-    role = (payload.role or "STUDENT").upper()
-    return verify_and_provision_ms_user(
-        email=payload.email,
-        name=name,
-        role=role,
-        batch_id=payload.batch_id,
-        phone=payload.phone,
-    )
 
 
 @app.get("/api/auth/me")
@@ -462,7 +437,7 @@ def google_callback(request: Request, state: str | None = None, code: str | None
 def microsoft_start(request: Request, role: str = "STUDENT"):
     """
     Initiate real Microsoft Entra ID / Office 365 OIDC login.
-    Redirects to Azure AD consent page. Falls back to demo mode if creds are missing.
+    Redirects to Azure AD consent page. Returns 400 if creds are missing.
     """
     if not MS_CONFIGURED:
         raise HTTPException(

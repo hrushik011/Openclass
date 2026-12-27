@@ -762,35 +762,13 @@
         const statusRes = await fetch("/api/auth/ms-status");
         const statusData = await statusRes.json();
 
-        if (statusData.configured) {
-          // Real Azure AD OIDC — redirect browser to backend start URL
-          showToast("Redirecting to Microsoft login…");
-          window.location.href = `/auth/microsoft/start?role=${encodeURIComponent(role)}`;
-          return; // page will redirect
+        if (!statusRes.ok || !statusData.configured) {
+          throw new Error("Microsoft sign-in is not configured on this server.");
         }
 
-        // --- Demo fallback: provision with known test account ---
-        const isFaculty = role === "FACULTY";
-        const email = isFaculty ? "priya.menon@college.edu" : "arjun.rao@college.edu";
-        const name = isFaculty ? "Priya Menon" : "Arjun Rao";
-        const batch_id = isFaculty ? null : undefined;
-
-        const res = await fetch("/api/auth/microsoft", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email, name, role, ...(batch_id ? { batch_id } : {}) })
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.detail || "Microsoft SSO authentication failed");
-        }
-        state.token = data.access_token;
-        state.user = data.user;
-        state.role = data.user.role.toLowerCase() === "faculty" ? "faculty" : "student";
-        localStorage.setItem("openclass_token", state.token);
-        localStorage.setItem("openclass_user", JSON.stringify(state.user));
-        showToast(`Demo MS 365 identity: ${state.user.email} (Azure AD not configured yet)`);
-        await api.loadDashboardData();
+        // Real Azure AD OIDC — redirect browser to backend start URL
+        showToast("Redirecting to Microsoft login…");
+        window.location.href = `/auth/microsoft/start?role=${encodeURIComponent(role)}`;
       } catch (err) {
         state.loginError = err.message;
       } finally {

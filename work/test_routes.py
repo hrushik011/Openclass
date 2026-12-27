@@ -4,7 +4,6 @@ from fastapi import BackgroundTasks, UploadFile
 import io
 from app.main import (
     login,
-    microsoft_sso,
     current_user_profile,
     list_classes,
     get_session_meet_link,
@@ -19,7 +18,6 @@ from app.main import (
     get_batches,
     get_people,
     LoginRequest,
-    MicrosoftAuthRequest,
     AssignmentCreate,
     AssignmentUpdate,
 )
@@ -36,10 +34,6 @@ print("1. Faculty Login OK:", fac_user["name"], "-", fac_user["role"])
 std_login = login(LoginRequest(email="arjun.rao@college.edu", password="password123", role="STUDENT"))
 std_user = std_login["user"]
 print("2. Student Login OK:", std_user["name"], "-", std_user["role"], "Batch:", std_user["batch_id"])
-
-# 3. Microsoft SSO
-ms_login = microsoft_sso(MicrosoftAuthRequest(email="arjun.rao@college.edu", name="Arjun Rao", role="STUDENT", batch_id="Batch 2"))
-print("3. Microsoft SSO OK:", ms_login["user"]["email"])
 
 # 4. List Classes (Student View - Filtered)
 std_classes = list_classes(current_user=std_user)
