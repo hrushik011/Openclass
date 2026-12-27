@@ -25,7 +25,7 @@
     toast: null,
     toastTimer: null,
     loading: false,
-    loginTab: "STUDENT", // "STUDENT" | "FACULTY"
+    loginStep: "email", // "email" | "password"
     loginEmail: "",
     loginPassword: "",
     loginError: "",
@@ -724,7 +724,7 @@
       return h;
     },
 
-    async login(email, password, role) {
+    async login(email, password) {
       state.loading = true;
       state.loginError = "";
       render();
@@ -732,28 +732,33 @@
         const res = await fetch("/api/auth/login", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email, password, role })
+          body: JSON.stringify({ email, password })
+        }).catch(() => {
+          throw new Error("Can't reach Openclass. Check your connection and try again.");
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          throw new Error(data.detail || "Authentication failed");
+          throw new Error(typeof data.detail === "string" ? data.detail : "Something went wrong. Please try again.");
         }
         state.token = data.access_token;
         state.user = data.user;
         state.role = data.user.role.toLowerCase();
         localStorage.setItem("openclass_token", state.token);
         localStorage.setItem("openclass_user", JSON.stringify(state.user));
+        state.loginStep = "email";
+        state.loginEmail = "";
         showToast(`Welcome back, ${state.user.name}! (${state.user.role})`);
         await api.loadDashboardData();
       } catch (err) {
         state.loginError = err.message;
       } finally {
+        state.loginPassword = "";
         state.loading = false;
         render();
       }
     },
 
-    async microsoftSso(role) {
+    async microsoftSso() {
       // Check if real Azure AD credentials are configured on the backend
       state.loading = true;
       state.loginError = "";
@@ -768,7 +773,7 @@
 
         // Real Azure AD OIDC — redirect browser to backend start URL
         showToast("Redirecting to Microsoft login…");
-        window.location.href = `/auth/microsoft/start?role=${encodeURIComponent(role)}`;
+        window.location.href = "/auth/microsoft/start";
       } catch (err) {
         state.loginError = err.message;
       } finally {
@@ -2008,8 +2013,11 @@
     applyTheme();
 
     if (!state.token || !state.user) {
+      const focusedId = document.activeElement && document.activeElement.id;
       root.innerHTML = renderLogin();
       bindLoginEvents();
+      const refocus = focusedId && document.getElementById(focusedId);
+      if (refocus && root.contains(refocus)) focusLoginField(refocus);
       return;
     }
 
@@ -2017,9 +2025,11 @@
     bindWorkspaceEvents();
   }
 
-  // --- 1. IMDR-Styled Institutional Login Component ---
+  // --- 1. Login Component ---
   function renderLogin() {
-    const isStudent = state.loginTab === "STUDENT";
+    const onPassword = state.loginStep === "password";
+    const busy = state.loading ? "disabled" : "";
+    const invalid = state.loginError ? `aria-invalid="true" aria-describedby="login-error"` : "";
     return `
       <div class="login-screen oc-think">
         ${renderAtmosphereBackdrop()}
@@ -2028,156 +2038,102 @@
           <span class="login-ring login-ring-b"></span>
           <span class="login-ring login-ring-c"></span>
         </div>
-        <div class="login-card">
+        <main class="login-card">
           <div class="login-brand">
-            ${renderOpenclassLogo(52, "oc-logo-login")}
-            <div>
-              <div class="login-title">Openclass</div>
-              <div style="font-size: 8px; font-family: var(--app-font-mono); color: #a78bfa; letter-spacing: 0.12em;">IMDR ACADEMIC CLOUD</div>
-            </div>
+            ${renderOpenclassLogo(52, "oc-logo-login").replace('decoding="async"', 'decoding="sync"') /* no blink on redraw */}
+            <div class="login-title">Openclass</div>
           </div>
 
-          <p class="login-sub">
-            A unified cognitive workspace connecting timetables, interactive Google Meet sessions, and assignment lifecycle.
-          </p>
+          <h1 class="login-heading">Which class is next?</h1>
+          <p class="login-sub">Sign in to find out.</p>
 
-          <!-- Primary SSO Buttons -->
-          <button class="sso-btn sso-google" id="btn-sso-google">
-            <svg width="16" height="16" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/></svg>
-            Continue with Institutional SSO (Google)
-          </button>
-
-          <button class="sso-btn sso-ms" id="btn-sso-ms">
-            <svg width="16" height="16" viewBox="0 0 24 24"><rect x="1" y="1" width="10" height="10" fill="#F25022"/><rect x="13" y="1" width="10" height="10" fill="#7FBA00"/><rect x="1" y="13" width="10" height="10" fill="#00A4EF"/><rect x="13" y="13" width="10" height="10" fill="#FFB900"/></svg>
-            Sign in with Microsoft 365 / Outlook
-          </button>
-
-          <div class="login-divider">or direct credentials</div>
-
-          <!-- Explicit Tabs for Student and Faculty -->
-          <div class="role-tabs">
-            <button class="role-tab-btn ${isStudent ? 'active' : ''}" id="tab-student">
-              🎓 Student Portal
-            </button>
-            <button class="role-tab-btn ${!isStudent ? 'active' : ''}" id="tab-faculty">
-              🏛️ Faculty Portal
-            </button>
-          </div>
-
-          <!-- Password Form -->
-          <form id="form-login">
-            <label class="field-label" for="login-email">College / Institutional Email</label>
-            <input
-              id="login-email"
-              type="email"
-              class="field-input"
-              required
-              placeholder="${isStudent ? 'arjun.rao@college.edu' : 'priya.menon@college.edu'}"
-              value="${state.loginEmail}"
-            />
-
-            <label class="field-label" for="login-password">Password</label>
-            <input
-              id="login-password"
-              type="password"
-              class="field-input"
-              required
-              placeholder="Enter institutional password"
-              value="${state.loginPassword || 'password123'}"
-            />
-
-            ${state.loginError ? `
-              <div style="background: rgba(255, 107, 107, 0.15); border: 1px solid #ff6b6b55; border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; font-size: 10px; color: #ff8b7b; display: flex; align-items: center; gap: 8px;">
-                ${getIcon("close", 14)}
-                <span>${state.loginError}</span>
+          <form id="form-login" novalidate aria-busy="${state.loading}">
+            ${onPassword ? `
+              <div class="login-account">
+                <span class="login-account-email">${escapeHtml(state.loginEmail)}</span>
+                <button type="button" class="login-change" id="btn-login-change" aria-label="Change email" ${busy}>Change</button>
               </div>
-            ` : ""}
+              <input type="email" name="username" autocomplete="username" value="${escapeHtml(state.loginEmail)}" hidden readonly />
+              <label class="field-label" for="login-password">Password</label>
+              <input id="login-password" name="password" type="password" class="field-input" autocomplete="current-password"
+                value="${escapeHtml(state.loginPassword)}" ${invalid} ${busy} />
+            ` : `
+              <label class="field-label" for="login-email">College email</label>
+              <input id="login-email" name="username" type="email" class="field-input" autocomplete="username" inputmode="email"
+                autocapitalize="none" spellcheck="false" value="${escapeHtml(state.loginEmail)}" ${invalid} ${busy} />
+            `}
 
-            <button type="submit" class="primary-btn" style="width: 100%; padding: 12px; margin-top: 4px;" ${state.loading ? "disabled" : ""}>
-              ${state.loading ? `<span class="spinner"></span>` : (isStudent ? `Sign in as Student` : `Sign in as Faculty`)}
+            ${state.loginError ? `<p class="login-error" id="login-error" role="alert">${escapeHtml(state.loginError)}</p>` : ""}
+
+            <button type="submit" class="primary-btn login-submit" ${busy}>
+              ${state.loading ? `<span class="spinner" aria-hidden="true"></span> Signing in…` : (onPassword ? "Sign in" : "Continue")}
             </button>
           </form>
 
-          <!-- Quick Test Accounts -->
-          <div class="demo-accounts">
-            <div class="demo-title">⚡ Instant Testing Shortcuts</div>
-            <div class="demo-chips">
-              <button class="demo-chip" data-email="priya.menon@college.edu" data-role="FACULTY">Faculty (Priya Menon)</button>
-              <button class="demo-chip" data-email="arjun.rao@college.edu" data-role="STUDENT">Student (Arjun Rao)</button>
-              <button class="demo-chip" data-email="meera.shah@college.edu" data-role="STUDENT">Student (Meera Shah)</button>
-              <button class="demo-chip" data-email="rohan.varma@college.edu" data-role="STUDENT">Student (Rohan Varma)</button>
-            </div>
+          <div class="login-divider">or sign in with</div>
+          <div class="login-sso">
+            <button type="button" class="sso-btn sso-google" id="btn-sso-google" aria-label="Sign in with Google" title="Google" ${busy}>
+              <svg width="20" height="20" aria-hidden="true" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/></svg>
+            </button>
+            <button type="button" class="sso-btn sso-ms" id="btn-sso-ms" aria-label="Sign in with Microsoft" title="Microsoft" ${busy}>
+              <svg width="20" height="20" aria-hidden="true" viewBox="0 0 24 24"><rect x="1" y="1" width="10" height="10" fill="#F25022"/><rect x="13" y="1" width="10" height="10" fill="#7FBA00"/><rect x="1" y="13" width="10" height="10" fill="#00A4EF"/><rect x="13" y="13" width="10" height="10" fill="#FFB900"/></svg>
+            </button>
           </div>
-        </div>
+        </main>
       </div>
       ${renderToast()}
     `;
   }
 
+  function focusLoginField(el) {
+    if (!el) return;
+    el.focus();
+    // Setting the value again moves the cursor to the end of the text.
+    if (el.tagName === "INPUT") { const text = el.value; el.value = ""; el.value = text; }
+  }
+
+  function showLoginStep(step, error = "") {
+    state.loginStep = step;
+    state.loginPassword = "";
+    state.loginError = error;
+    render();
+    focusLoginField(document.getElementById(step === "password" ? "login-password" : "login-email"));
+  }
+
   function bindLoginEvents() {
-    const tabStudent = document.getElementById("tab-student");
-    const tabFaculty = document.getElementById("tab-faculty");
     const emailInput = document.getElementById("login-email");
     const passwordInput = document.getElementById("login-password");
-    const form = document.getElementById("form-login");
 
-    if (tabStudent) {
-      tabStudent.addEventListener("click", () => {
-        state.loginTab = "STUDENT";
-        state.loginEmail = "arjun.rao@college.edu";
-        state.loginPassword = "password123";
-        state.loginError = "";
-        render();
-      });
-    }
+    // Keep typed text in state so a re-render (such as a toast closing) never wipes it.
+    if (emailInput) emailInput.addEventListener("input", () => { state.loginEmail = emailInput.value; });
+    if (passwordInput) passwordInput.addEventListener("input", () => { state.loginPassword = passwordInput.value; });
 
-    if (tabFaculty) {
-      tabFaculty.addEventListener("click", () => {
-        state.loginTab = "FACULTY";
-        state.loginEmail = "priya.menon@college.edu";
-        state.loginPassword = "password123";
-        state.loginError = "";
-        render();
-      });
-    }
-
-    if (form) {
-      form.addEventListener("submit", (e) => {
-        e.preventDefault();
-        const email = emailInput.value.trim();
-        const password = passwordInput.value;
-        api.login(email, password, state.loginTab);
-      });
-    }
-
-    // SSO buttons
-    const btnGoogle = document.getElementById("btn-sso-google");
-    if (btnGoogle) {
-      btnGoogle.addEventListener("click", () => {
-        const isFaculty = state.loginTab === "FACULTY";
-        const email = isFaculty ? "priya.menon@college.edu" : "arjun.rao@college.edu";
-        api.login(email, "password123", state.loginTab);
-      });
-    }
-
-    const btnMs = document.getElementById("btn-sso-ms");
-    if (btnMs) {
-      btnMs.addEventListener("click", () => {
-        api.microsoftSso(state.loginTab);
-      });
-    }
-
-    // Demo chips
-    document.querySelectorAll(".demo-chip").forEach((chip) => {
-      chip.addEventListener("click", () => {
-        const email = chip.dataset.email;
-        const role = chip.dataset.role;
-        state.loginTab = role;
-        state.loginEmail = email;
-        state.loginPassword = "password123";
-        api.login(email, "password123", role);
-      });
+    document.getElementById("form-login").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (state.loading) return;
+      if (state.loginStep === "email") {
+        state.loginEmail = emailInput.value.trim();
+        if (!state.loginEmail) return showLoginStep("email", "Enter your college email.");
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@.]+$/.test(state.loginEmail)) {
+          return showLoginStep("email", "Enter a valid email, like name@college.edu.");
+        }
+        return showLoginStep("password");
+      }
+      state.loginPassword = passwordInput.value;
+      if (!state.loginPassword) return showLoginStep("password", "Enter your password.");
+      await api.login(state.loginEmail, state.loginPassword);
+      if (!state.token) showLoginStep("password", state.loginError);
     });
+
+    const btnChange = document.getElementById("btn-login-change");
+    if (btnChange) btnChange.addEventListener("click", () => showLoginStep("email"));
+
+    // The server has no Google sign-in yet: /auth/google/start only connects Google Meet.
+    document.getElementById("btn-sso-google").addEventListener("click", () => {
+      state.loginError = "Google sign-in isn't available yet. Use your college email instead.";
+      render();
+    });
+    document.getElementById("btn-sso-ms").addEventListener("click", () => api.microsoftSso());
   }
 
   function shouldShowThreadQuickAction() {

@@ -160,7 +160,7 @@ def as_dict(item):
 MS_CONFIGURED = bool(MS_CLIENT_ID and MS_CLIENT_SECRET)
 
 
-def ms_authorization_url(state: str, role: str = "STUDENT") -> str:
+def ms_authorization_url(state: str) -> str:
     """Build the Microsoft Entra ID authorization URL for OIDC login."""
     params = {
         "client_id": MS_CLIENT_ID,
@@ -168,7 +168,7 @@ def ms_authorization_url(state: str, role: str = "STUDENT") -> str:
         "redirect_uri": MS_REDIRECT_URI,
         "response_mode": "query",
         "scope": "openid profile email User.Read",
-        "state": f"{state}:{role}",  # encode role in state
+        "state": state,
         "prompt": "select_account",
     }
     tenant = microsoft_oauth_tenant()
@@ -367,7 +367,6 @@ def shutdown():
 class LoginRequest(BaseModel):
     email: str
     password: str
-    role: Optional[str] = "STUDENT"  # "STUDENT" or "FACULTY"
 
 
 class TestEmailRequest(BaseModel):
@@ -380,17 +379,16 @@ class TestEmailRequest(BaseModel):
 
 
 @app.post("/api/auth/login")
-def login(payload: LoginRequest):
+def login(payload: LoginRequest): 
     """
-    Password login with explicit tabs for 'Student' and 'Faculty'.
-    Enforces role separation and returns JWT session token.
+    Password login. The role comes from the stored account, never from the request.
     """
     if not payload.email or not payload.password:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Email and password are required.",
         )
-    return authenticate_user(payload.email, payload.password, payload.role)
+    return authenticate_user(payload.email, payload.password)
 
 
 @app.get("/api/auth/me")
@@ -434,7 +432,7 @@ def google_callback(request: Request, state: str | None = None, code: str | None
 
 
 @app.get("/auth/microsoft/start")
-def microsoft_start(request: Request, role: str = "STUDENT"):
+def microsoft_start(request: Request):
     """
     Initiate real Microsoft Entra ID / Office 365 OIDC login.
     Redirects to Azure AD consent page. Returns 400 if creds are missing.
@@ -450,8 +448,7 @@ def microsoft_start(request: Request, role: str = "STUDENT"):
         )
     state = secrets.token_urlsafe(24)
     request.session["ms_oauth_state"] = state
-    request.session["ms_login_role"] = role.upper()
-    url = ms_authorization_url(state=state, role=role.upper())
+    url = ms_authorization_url(state=state)
     return RedirectResponse(url)
 
 
@@ -473,16 +470,11 @@ def microsoft_callback(
         return RedirectResponse(f"/?ms_error={urllib.parse.quote(error_description or error)}")
 
     stored_state = request.session.get("ms_oauth_state")
-    if not state or not stored_state or not state.startswith(stored_state):
+    if not state or not stored_state or state != stored_state:
         return RedirectResponse("/?ms_error=invalid_state")
 
     if not code:
         return RedirectResponse("/?ms_error=no_code")
-
-    # Determine role from state suffix or session
-    role = request.session.get("ms_login_role", "STUDENT")
-    if ":" in state:
-        role = state.split(":", 1)[1].upper()
 
     try:
         claims = ms_exchange_code(code)
@@ -497,7 +489,7 @@ def microsoft_callback(
         return RedirectResponse("/?ms_error=no_email_in_token")
 
     try:
-        result = verify_and_provision_ms_user(email=email, name=name, role=role)
+        result = verify_and_provision_ms_user(email=email, name=name)
     except Exception as exc:
         logger.error(f"MS user provisioning failed: {exc}")
         return RedirectResponse(f"/?ms_error={urllib.parse.quote(str(exc))}")
@@ -505,7 +497,6 @@ def microsoft_callback(
     token = result["access_token"]
     # Clear state from session
     request.session.pop("ms_oauth_state", None)
-    request.session.pop("ms_login_role", None)
 
     # Pass token to frontend via a short-lived cookie; JS reads & stores in localStorage
     response = RedirectResponse("/?ms_sso=1")

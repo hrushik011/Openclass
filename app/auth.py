@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 import jwt
@@ -23,8 +24,8 @@ def hash_password(password: str) -> str:
 
 def verify_password(plain_password: str, hashed_password: Optional[str]) -> bool:
     if not hashed_password:
-        return True  # Allow initial setup / demo login
-    return hash_password(plain_password) == hashed_password
+        return False  # No password set: never allow a passwordless sign-in
+    return hmac.compare_digest(hash_password(plain_password), hashed_password)
 
 
 def validate_college_domain(email: str) -> bool:
@@ -138,68 +139,25 @@ def require_student(current_user: dict = Depends(get_current_user)) -> dict:
     return current_user
 
 
-def authenticate_user(email: str, password: str, expected_role: Optional[str] = None) -> dict:
+# Shared by the old "Instant Testing Shortcuts" and published in the page source.
+BLOCKED_PASSWORDS = {"password123"}
+
+
+def authenticate_user(email: str, password: str) -> dict:
+    """Check a password. The role always comes from the stored account."""
     email = email.strip().lower()
     with connect() as db:
         user = db.execute("SELECT * FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
-        if not user:
-            # Check student or faculty records
-            student = db.execute("SELECT * FROM students WHERE LOWER(email) = ?", (email,)).fetchone()
-            if student:
-                user_role = "STUDENT"
-                user_name = student["name"]
-                batch = student["batch_id"]
-                phone = student["phone"] or ""
-            else:
-                faculty = db.execute("SELECT * FROM faculty WHERE LOWER(email) = ?", (email,)).fetchone()
-                if faculty:
-                    user_role = "FACULTY"
-                    user_name = faculty["full_name"]
-                    batch = None
-                    phone = faculty["phone"] or ""
-                else:
-                    from .services.roster import find_ingested_student
-                    user_name = email.split("@")[0].replace(".", " ").title()
-                    user_role = (expected_role or "STUDENT").upper()
-                    roster_student = find_ingested_student(db, email=email, name=user_name, roll_no=email)
-                    if roster_student:
-                        user_name = roster_student.get("name") or user_name
-                        batch = roster_student.get("batch_id") if user_role == "STUDENT" else None
-                    else:
-                        batch = None
-                    phone = ""
-
-            stamp = now()
-            hashed = hash_password(password)
-            cur = db.execute(
-                """INSERT INTO users (email, name, role, password_hash, phone, batch_id, active, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
-                   ON CONFLICT(email) DO UPDATE SET password_hash=excluded.password_hash""",
-                (email, user_name, user_role, hashed, phone, batch, stamp, stamp)
-            )
-            user = db.execute("SELECT * FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
-
-        user_dict = dict(user)
-        from .services.roster import apply_ingested_student_profile
-        user_dict = apply_ingested_student_profile(db, user_dict)
-
-        # Enforce role matching tab if specified
-        if expected_role and user_dict["role"].upper() != expected_role.upper():
+        password_ok = verify_password(password, user["password_hash"] if user else None)
+        # One message for every failure, so it never reveals whether an email is registered.
+        if not user or not password_ok or password in BLOCKED_PASSWORDS:
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"This account is registered as {user_dict['role'].title()}. Please switch to the {user_dict['role'].title()} tab to sign in.",
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Incorrect email or password.",
             )
 
-        # Check password hash
-        if user_dict.get("password_hash"):
-            if not verify_password(password, user_dict["password_hash"]):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid password. Please check your credentials.",
-                )
-        else:
-            # Set password on first successful login
-            db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), user_dict["id"]))
+        from .services.roster import apply_ingested_student_profile
+        user_dict = apply_ingested_student_profile(db, dict(user))
 
     token_payload = {
         "sub": str(user_dict["id"]),
@@ -220,17 +178,21 @@ def authenticate_user(email: str, password: str, expected_role: Optional[str] = 
 def verify_and_provision_ms_user(
     email: str,
     name: str,
-    role: str = "STUDENT",
     batch_id: Optional[str] = None,
     phone: Optional[str] = None,
 ) -> dict:
     email = email.strip().lower()
-    role = role.upper()
-    if role not in {"FACULTY", "STUDENT"}:
-        role = "STUDENT"
 
     stamp = now()
     with connect() as db:
+        # Role comes from the stored account. Unknown emails are never made faculty.
+        known = db.execute("SELECT role FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
+        if known:
+            role = known["role"]
+        elif db.execute("SELECT 1 FROM faculty WHERE LOWER(email) = ?", (email,)).fetchone():
+            role = "FACULTY"
+        else:
+            role = "STUDENT"
         from .services.roster import find_ingested_student
         roster_student = find_ingested_student(db, email=email, name=name, roll_no=email) if role == "STUDENT" else None
         if roster_student:

@@ -12,3 +12,30 @@ html[data-theme="dark"] .oc-think { background: #0f172a url("data:image/svg+xml,
 /* Lift the solid login card off the pattern. */
 html[data-theme="light"] .oc-think .login-card { box-shadow: 0 12px 32px rgba(15, 23, 42, 0.10) !important; }
 html[data-theme="dark"] .oc-think .login-card { box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45) !important; }
+
+/* Login card */
+/* No entry animation: the card redraws at each step and would flash. */
+.oc-think .login-card { width: 340px; max-width: 100%; padding: 28px 24px; animation: none; }
+/* Trim the empty space built into the logo image so the row looks centred. */
+.oc-think .oc-logo-login { margin: 0 -13px 0 -19px; }
+.oc-think .login-brand { justify-content: center; gap: 4px; margin-bottom: 20px; }
+.oc-think .login-brand .login-title { font-size: 1.375rem; }
+.oc-think .login-heading { margin: 0; font-size: 22px; font-weight: 700; line-height: 1.25; text-align: center; color: var(--oc-text); }
+.oc-think .login-sub { margin: 6px 0 22px; font-size: 14px; text-align: center; }
+.oc-think .field-label { display: block; margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--oc-text); }
+/* 16px text stops iPhones zooming in when a box is tapped. */
+.oc-think .field-input { display: block; width: 100%; height: 44px; margin: 0; padding: 0 12px; box-sizing: border-box; font-size: 16px; }
+.oc-think .login-account { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 14px; font-size: 14px; color: var(--oc-text); }
+.oc-think .login-account-email { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oc-think .login-change { flex: none; padding: 6px; border: 0; background: none; font: inherit; font-weight: 600; color: #7c3aed; cursor: pointer; }
+html[data-theme="dark"] .oc-think .login-change { color: #a78bfa; }
+.oc-think .login-error { margin: 10px 0 0; font-size: 13px; line-height: 1.4; color: #b91c1c; }
+html[data-theme="dark"] .oc-think .login-error { color: #fca5a5; }
+.oc-think .login-submit { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; height: 44px; margin-top: 14px; padding: 0 16px; font-size: 15px; font-weight: 600; }
+.oc-think .login-divider { margin: 20px 0 14px; font-size: 13px; letter-spacing: 0; text-transform: none; color: var(--oc-muted); }
+.oc-think .login-divider::before, .oc-think .login-divider::after { background: var(--oc-border); }
+.oc-think .login-sso { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.oc-think .sso-btn { height: 44px; margin: 0; padding: 0; }
+.oc-think button:disabled { opacity: 0.65; cursor: default; }
+.oc-think button:focus-visible { outline: 2px solid #7c3aed; outline-offset: 2px; }
+@media (max-width: 767px) { .oc-think { padding: 24px 16px; } }
