@@ -338,7 +338,7 @@ def save_local_credential(
                 title or original_filename,
                 issuer or "Inter-college / offline",
                 description,
-                image_url,
+                None,
                 verify_key,
                 json.dumps(meta),
                 str(disk_path),
