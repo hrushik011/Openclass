@@ -25,6 +25,8 @@
     toast: null,
     toastTimer: null,
     loading: false,
+    startup: null, // null | "loading" | "error", while a saved session is being restored
+    startupError: "",
     loginStep: "email", // "email" | "password"
     loginEmail: "",
     loginPassword: "",
@@ -841,15 +843,15 @@
       return user.roll_no || user.roster_id || user.student_id || user.id || null;
     },
 
-    async loadStudentAttendance() {
+    async loadStudentAttendance(opts) {
       if (!state.token) return;
       try {
-        let res = await fetch("/api/student/attendance", { headers: api.headers() });
+        let res = await fetch("/api/student/attendance", { headers: api.headers(), ...opts });
         if (!res.ok) {
           const sid = api.studentId();
           if (!sid) return;
           res = await fetch(`/api/attendance/student/${encodeURIComponent(sid)}`, {
-            headers: api.headers()
+            headers: api.headers(), ...opts
           });
         }
         if (res.ok) state.studentAttendance = await res.json();
@@ -858,11 +860,11 @@
       }
     },
 
-    async loadFacultyAttendanceSummary() {
+    async loadFacultyAttendanceSummary(opts) {
       if (!state.token) return;
       try {
         const res = await fetch("/api/faculty/attendance/summary", {
-          headers: api.headers()
+          headers: api.headers(), ...opts
         });
         if (res.ok) state.facultyAttendance = await res.json();
       } catch (e) {
@@ -870,10 +872,10 @@
       }
     },
 
-    async loadThreads() {
+    async loadThreads(opts) {
       if (!state.token) return;
       try {
-        const res = await fetch("/api/threads", { headers: api.headers() });
+        const res = await fetch("/api/threads", { headers: api.headers(), ...opts });
         if (res.ok) state.threads = await res.json();
       } catch (e) {
         console.warn("Threads fetch failed", e);
@@ -938,17 +940,17 @@
       }
     },
 
-    async loadDashboardData() {
+    async loadDashboardData(opts) {
       if (!state.token) return;
       try {
         const isStudent = String(state.user?.role || "").toUpperCase() === "STUDENT";
         const classUrl = isStudent ? "/api/student/dashboard" : "/api/classes";
         const [clsRes, assignRes, batchRes, peopleRes, notesRes] = await Promise.all([
-          fetch(classUrl, { headers: api.headers() }),
-          fetch("/api/assignments", { headers: api.headers() }),
-          fetch("/api/batches", { headers: api.headers() }),
-          fetch("/api/people", { headers: api.headers() }),
-          fetch("/api/notes", { headers: api.headers() })
+          fetch(classUrl, { headers: api.headers(), ...opts }),
+          fetch("/api/assignments", { headers: api.headers(), ...opts }),
+          fetch("/api/batches", { headers: api.headers(), ...opts }),
+          fetch("/api/people", { headers: api.headers(), ...opts }),
+          fetch("/api/notes", { headers: api.headers(), ...opts })
         ]);
         if (clsRes.ok) {
           const payload = await clsRes.json();
@@ -970,21 +972,23 @@
         if (batchRes.ok) state.batches = await batchRes.json();
         if (peopleRes.ok) state.people = await peopleRes.json();
         if (notesRes && notesRes.ok) state.notes = await notesRes.json();
-        await api.loadSubjects();
-        await api.loadRosterStatus();
-        await api.loadStudentAttendance();
-        await api.loadFacultyAttendanceSummary();
-        await api.loadThreads();
-        if (isStudent) await api.loadCredentials();
+        await api.loadSubjects(opts);
+        await api.loadRosterStatus(opts);
+        await api.loadStudentAttendance(opts);
+        await api.loadFacultyAttendanceSummary(opts);
+        await api.loadThreads(opts);
+        if (isStudent) await api.loadCredentials(opts);
+        return true;
       } catch (e) {
         console.error("Data fetch error", e);
+        return false;
       }
     },
 
-    async loadCredentials() {
+    async loadCredentials(opts) {
       if (!state.token) return;
       try {
-        const res = await fetch("/api/student/credentials", { headers: api.headers() });
+        const res = await fetch("/api/student/credentials", { headers: api.headers(), ...opts });
         if (!res.ok) return;
         const data = await res.json();
         state.credentials = data.credentials || [];
@@ -1335,9 +1339,9 @@
       }
     },
 
-    async loadSubjects() {
+    async loadSubjects(opts) {
       try {
-        const res = await fetch("/api/subjects", { headers: api.headers() });
+        const res = await fetch("/api/subjects", { headers: api.headers(), ...opts });
         if (!res.ok) return;
         const data = await res.json();
         const list = Array.isArray(data) ? data : (data.subjects || []);
@@ -1349,9 +1353,9 @@
       }
     },
 
-    async loadRosterStatus() {
+    async loadRosterStatus(opts) {
       try {
-        const res = await fetch("/api/roster/status", { headers: api.headers() });
+        const res = await fetch("/api/roster/status", { headers: api.headers(), ...opts });
         if (!res.ok) return;
         state.rosterStatus = await res.json();
         applyViewerProfile(state.rosterStatus);
@@ -2021,8 +2025,83 @@
       return;
     }
 
+    if (state.startup) {
+      root.innerHTML = renderStartup();
+      const retry = document.getElementById("btn-startup-retry");
+      if (retry) retry.addEventListener("click", restoreSession);
+      return;
+    }
+
     root.innerHTML = renderWorkspace();
     bindWorkspaceEvents();
+  }
+
+  // --- Restoring a saved session ---
+  const STARTUP_TIMEOUT_MS = 20000;
+
+  function renderStartup() {
+    const failed = state.startup === "error";
+    return `
+      <div style="min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 24px 16px; box-sizing: border-box; text-align: center;">
+        ${renderOpenclassLogo(52, "oc-logo-login")}
+        ${failed ? `
+          <p role="alert" style="margin: 0; font-size: 15px; color: var(--oc-text);">${escapeHtml(state.startupError)}</p>
+          <button type="button" class="primary-btn" id="btn-startup-retry" style="padding: 10px 20px; font-size: 14px;">Try again</button>
+        ` : `
+          <p role="status" style="margin: 0; display: flex; align-items: center; gap: 10px; font-size: 15px; color: var(--oc-muted);">
+            <span class="spinner" aria-hidden="true" style="border-color: var(--oc-border); border-top-color: var(--oc-purple);"></span>
+            Loading your classes…
+          </p>
+        `}
+      </div>
+    `;
+  }
+
+  async function restoreSession() {
+    state.startup = "loading";
+    state.startupError = "";
+    render();
+
+    const controller = new AbortController();
+    // no-store: otherwise, after refreshing a slow page, the browser can queue these
+    // requests behind the abandoned ones for up to 20 seconds.
+    const opts = { signal: controller.signal, cache: "no-store" };
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error("Openclass is taking too long to respond. Please try again."));
+        controller.abort(); // cancel what's still open, or it would hold up the retry
+      }, STARTUP_TIMEOUT_MS);
+    });
+    const unreachable = "Can't reach Openclass. Check your connection and try again.";
+
+    const load = async () => {
+      // Most data endpoints answer 200 even for an expired token, so check the token itself first.
+      const me = await fetch("/api/auth/me", { headers: api.headers(), ...opts })
+        .catch(() => { throw new Error(unreachable); });
+      if (me.status === 401) return false;
+      if (!me.ok) throw new Error("Something went wrong on our side. Please try again.");
+      if (!(await api.loadDashboardData(opts))) throw new Error(unreachable);
+      return true;
+    };
+
+    try {
+      const accepted = await Promise.race([load(), timeout]);
+      if (!accepted) {
+        state.token = null;
+        state.user = null;
+        localStorage.removeItem("openclass_token");
+        localStorage.removeItem("openclass_user");
+        state.loginError = "Your session has expired. Please sign in again.";
+      }
+      state.startup = null;
+    } catch (err) {
+      state.startup = "error";
+      state.startupError = err.message;
+    } finally {
+      clearTimeout(timer);
+      render();
+    }
   }
 
   // --- 1. Login Component ---
@@ -5553,9 +5632,10 @@
   // --- Initial Startup ---
   window.addEventListener("DOMContentLoaded", async () => {
     if (state.token && state.user) {
-      await api.loadDashboardData();
+      await restoreSession();
+    } else {
+      render();
     }
-    render();
     scheduleDayRollover();
   });
   document.addEventListener("visibilitychange", () => {
