@@ -25,9 +25,12 @@ ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440
 GOOGLE_OAUTH_CLIENT_ID = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "")
 GOOGLE_OAUTH_CLIENT_SECRET = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "")
 GOOGLE_OAUTH_REDIRECT_URI = os.getenv("GOOGLE_OAUTH_REDIRECT_URI", "http://localhost:8000/auth/google/callback")
-GOOGLE_OAUTH_CONFIGURED = os.getenv("GOOGLE_OAUTH_CONFIGURED", "").lower() in ("true", "1") or bool(
-    GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET
-)
+# Who may connect the one Google account that creates Meet links (comma-separated). Empty = nobody.
+GOOGLE_ADMIN_EMAILS = {
+    email.strip().lower() for email in os.getenv("GOOGLE_ADMIN_EMAILS", "").split(",") if email.strip()
+}
+# Encrypts the saved Google token, so a leaked database does not leak the account.
+GOOGLE_TOKEN_KEY = os.getenv("GOOGLE_TOKEN_KEY", "").strip()
 MEET_CREATION_ALLOWED = os.getenv("MEET_CREATION_ALLOWED", "true").lower() in ("true", "1", "yes")
 
 # Microsoft Entra ID (MS Office 365 OAuth)

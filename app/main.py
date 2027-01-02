@@ -35,7 +35,6 @@ from starlette.middleware.sessions import SessionMiddleware
 from .auth import (
     authenticate_user,
     get_current_user,
-    get_optional_current_user,
     require_faculty,
     require_student,
     verify_and_provision_ms_user,
@@ -45,9 +44,9 @@ from .config import (
     APP_SESSION_SECRET,
     EMAIL_DELIVERY_ALLOWED,
     EMAIL_DELIVERY_ENABLED,
+    GOOGLE_ADMIN_EMAILS,
     GOOGLE_OAUTH_CLIENT_ID,
     GOOGLE_OAUTH_CLIENT_SECRET,
-    GOOGLE_OAUTH_CONFIGURED,
     GOOGLE_OAUTH_REDIRECT_URI,
     MEET_CREATION_ALLOWED,
     MS_CLIENT_ID,
@@ -66,8 +65,15 @@ from .email import (
     prefix_subject,
     send_platform_email,
 )
-from .gmail_sender import send_email
-from .google_meet import build_meeting_launch_url, create_meeting_space
+from .google_meet import (
+    MEET_SCOPE,
+    TOKEN_URI,
+    MeetUnavailable,
+    connection_state,
+    missing_settings,
+    save_refresh_token,
+)
+from .meeting_links import checked_meeting_url, class_for_display, meeting_service
 from .services.assignment import (
     create_assignment_zip_archive,
     save_assignment_reference_file,
@@ -102,16 +108,19 @@ from .services.platform_notifications import (
 from .services.roster import (
     assignment_visible_to_student,
     batches_compatible,
+    enrollment_matches_session,
     faculty_match_keys,
     is_all_batches,
     is_generalist_user,
     list_batches_for_subject,
     list_subjects_for_user,
+    normalize_batch,
     faculty_for_student,
     list_recipient_students,
     listed_roster_batches,
     note_visible_to_student,
     persist_student_roster,
+    preferred_batch_label,
     apply_ingested_student_profile,
     rebuild_faculty_subject_batches,
     roster_status, 
@@ -124,9 +133,13 @@ from .services.roster import (
     _session_exists,
 )
 from .timetable_engine import (
+    STORE_PATH,
     enrolled_week,
     ingest_master_data,
     ingest_time_table,
+    parse_batch_allocation_matrix,
+    parse_students_testng,
+    parse_time_table_sheet,
     resolve_student,
     roster_people_for_persist, 
     subscriptions_for_user,
@@ -154,6 +167,20 @@ app.add_middleware(SessionMiddleware, secret_key=APP_SESSION_SECRET, https_only=
 
 def as_dict(item):
     return dict(item) if item else None
+
+
+def _is_faculty(user: dict) -> bool:
+    return str(user.get("role") or "").upper() == "FACULTY"
+
+
+def _own_student_ids(user: dict) -> set[str]:
+    ids = {str(user.get(key) or "") for key in ("id", "roll_no", "roster_id", "student_id")}
+    return {value for value in ids if value and value != "None"}
+
+
+def _require_access(allowed: bool) -> None:
+    if not allowed:
+        raise HTTPException(status_code=403, detail="You do not have access to this item.")
 
 
 # Whether real Microsoft Entra ID (Azure AD) credentials are configured
@@ -210,33 +237,22 @@ def ms_exchange_code(code: str) -> dict:
 
 
 
-def oauth_flow():
+def oauth_flow() -> Flow:
     client = {
         "web": {
             "client_id": GOOGLE_OAUTH_CLIENT_ID,
             "client_secret": GOOGLE_OAUTH_CLIENT_SECRET,
             "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-            "token_uri": "https://oauth2.googleapis.com/token",
+            "token_uri": TOKEN_URI,
             "redirect_uris": [GOOGLE_OAUTH_REDIRECT_URI],
         }
     }
-    scopes = [
-        "https://www.googleapis.com/auth/meetings.space.created",
-        "https://www.googleapis.com/auth/gmail.send",
-        "https://www.googleapis.com/auth/calendar.events",
-    ]
-    return Flow.from_client_config(client, scopes=scopes, redirect_uri=GOOGLE_OAUTH_REDIRECT_URI)
-
-
-def saved_credentials() -> Optional[str]:
-    try:
-        with connect() as db:
-            row = db.execute("SELECT credentials_json FROM google_credentials WHERE id=1").fetchone()
-            if row:
-                return row["credentials_json"]
-    except Exception:
-        pass
-    return None
+    return Flow.from_client_config(
+        client,
+        scopes=[MEET_SCOPE],
+        redirect_uri=GOOGLE_OAUTH_REDIRECT_URI,
+        autogenerate_code_verifier=True,  # PKCE is off unless asked for
+    )
 
 
 def get_batch_student_recipients(batch_id: str) -> list[dict]:
@@ -293,40 +309,11 @@ def get_notes_student_recipients(subject: str, specialization: Optional[str] = N
     return list_recipient_students(subject=subject, batch_id=specialization)
 
 
-def meeting_for(session_id: int) -> dict:
-    with connect() as db:
-        item = db.execute("SELECT * FROM class_sessions WHERE id=?", (session_id,)).fetchone()
-        if not item:
-            raise HTTPException(404, "Class session not found")
-        item_dict = dict(item)
-        if item_dict.get("google_meet_url"):
-            return {
-                "space_id": item_dict.get("google_meet_space_id"),
-                "meeting_url": item_dict.get("google_meet_url"),
-                "faculty_host_url": f"{item_dict.get('google_meet_url')}?authuser={item_dict.get('faculty_name', '')}&hs=122",
-                "created": False,
-                "host_controls": {
-                    "sole_host": True,
-                    "host_faculty": item_dict.get("faculty_name"),
-                    "restricted_students": True,
-                },
-            }
-
-        creds = saved_credentials()
-        meeting = create_meeting_space(
-            credentials_json_str=creds,
-            faculty_email=item_dict.get("faculty_name"),
-            subject=item_dict.get("subject"),
-        )
-        db.execute(
-            "UPDATE class_sessions SET google_meet_space_id=?, google_meet_url=?, updated_at=? WHERE id=?",
-            (meeting["space_id"], meeting["meeting_url"], now(), session_id),
-        )
-        db.execute(
-            "INSERT INTO delivery_log(class_session_id, action, status, detail, created_at) VALUES(?, 'google_meet_created', 'success', ?, ?)",
-            (session_id, f"URL: {meeting['meeting_url']} · Host: {meeting['host_email']}", now()),
-        )
-    return {**meeting, "created": True}
+def _meeting_url_or_reject(value: Optional[str]) -> Optional[str]:
+    try:
+        return checked_meeting_url(value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 # --- Lifecycle Events ---
@@ -397,35 +384,80 @@ def current_user_profile(user: dict = Depends(get_current_user)):
     return user
 
 
-# --- Google OAuth Endpoints ---
+# --- Google Meet connection (one Openclass account for the whole app) ---
+
+GOOGLE_ATTEMPT_MINUTES = 10
 
 
-@app.get("/auth/google/start")
-def google_start(request: Request):
-    if not GOOGLE_OAUTH_CONFIGURED:
-        raise HTTPException(400, "Add your real Google OAuth values to .env first.")
+def _is_google_admin(email: Optional[str]) -> bool:
+    return bool(email) and email.strip().lower() in GOOGLE_ADMIN_EMAILS
+
+
+@app.get("/api/google/status")
+def google_status(current_user: dict = Depends(get_current_user)):
+    """Only people who may connect the account learn anything about it."""
+    if not _is_google_admin(current_user.get("email")):
+        return {"can_connect": False}
+    return {"can_connect": True, "state": connection_state(), "missing": missing_settings()}
+
+
+@app.post("/api/google/connect")
+def google_connect(request: Request, current_user: dict = Depends(get_current_user)):
+    if not _is_google_admin(current_user.get("email")):
+        raise HTTPException(403, "You are not allowed to connect the Google account.")
+    missing = missing_settings()
+    if missing:
+        raise HTTPException(400, f"Set these on the server first: {', '.join(missing)}")
     flow = oauth_flow()
-    url, state = flow.authorization_url(access_type="offline", include_granted_scopes="true", prompt="consent")
-    request.session["oauth_state"] = state
-    request.session["code_verifier"] = flow.code_verifier
-    return RedirectResponse(url)
+    url, state = flow.authorization_url(access_type="offline", prompt="select_account consent")
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=GOOGLE_ATTEMPT_MINUTES)).isoformat()
+    with connect() as db:
+        db.execute("DELETE FROM google_oauth_attempts WHERE expires_at < ? OR email = ?", (now(), current_user["email"]))
+        db.execute(
+            "INSERT INTO google_oauth_attempts(state_hash, email, code_verifier, expires_at) VALUES(?, ?, ?, ?)",
+            (hashlib.sha256(state.encode()).hexdigest(), current_user["email"], flow.code_verifier, expires),
+        )
+    request.session["google_oauth_state"] = state  # ties the return trip to this browser
+    return {"url": url}
 
 
 @app.get("/auth/google/callback")
-def google_callback(request: Request, state: str | None = None, code: str | None = None):
-    if not code or state != request.session.get("oauth_state"):
-        raise HTTPException(400, "Invalid Google OAuth callback state.")
-    flow = oauth_flow()
-    code_verifier = request.session.get("code_verifier")
-    flow.fetch_token(code=code, code_verifier=code_verifier)
+def google_callback(
+    request: Request,
+    state: Optional[str] = None,
+    code: Optional[str] = None,
+    error: Optional[str] = None,
+):
+    """Google sends the browser back here. Each attempt works once, for the person who started it."""
+    browser_state = request.session.pop("google_oauth_state", None)
+    if not state or not browser_state or not secrets.compare_digest(state.encode(), browser_state.encode()):
+        return RedirectResponse("/?google=invalid")
     with connect() as db:
-        db.execute(
-            """INSERT INTO google_credentials(id, credentials_json, updated_at)
-               VALUES(1, ?, ?)
-               ON CONFLICT(id) DO UPDATE SET credentials_json=excluded.credentials_json, updated_at=excluded.updated_at""",
-            (flow.credentials.to_json(), now()),
-        )
-    return RedirectResponse("/")
+        attempt = db.execute(
+            "DELETE FROM google_oauth_attempts WHERE state_hash = ? RETURNING email, code_verifier, expires_at",
+            (hashlib.sha256(state.encode()).hexdigest(),),
+        ).fetchone()
+        active = attempt and db.execute(
+            "SELECT 1 FROM users WHERE LOWER(email) = LOWER(?) AND active = 1", (attempt["email"],)
+        ).fetchone()
+    if not attempt or attempt["expires_at"] < now():
+        return RedirectResponse("/?google=invalid")
+    if not active or not _is_google_admin(attempt["email"]):
+        return RedirectResponse("/?google=not_allowed")
+    if error or not code:
+        return RedirectResponse("/?google=cancelled")
+    try:
+        flow = oauth_flow()
+        flow.fetch_token(code=code, code_verifier=attempt["code_verifier"])
+        if not flow.credentials.refresh_token:
+            raise ValueError("no refresh token")
+        save_refresh_token(flow.credentials.refresh_token)
+    except (Exception, Warning) as exc:
+        # Log only the kind of failure: the details can contain the token.
+        logger.error("Google connection failed: %s", type(exc).__name__)
+        return RedirectResponse("/?google=failed")
+    logger.info("Google Meet account connected")
+    return RedirectResponse("/?google=connected")
 
 
 # --- Microsoft Entra ID (Azure AD) OIDC Routes ---
@@ -524,17 +556,13 @@ def ms_sso_status():
 @app.post("/api/test-email")
 def test_platform_email(
     payload: TestEmailRequest,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(require_faculty),
 ):
     """
     Send a single Resend test message to verify platform email (updates@useopenclass.in).
-    Allowed in development/test APP_MODE or for faculty/admin users.
+    Faculty only.
     """
     role = str((current_user or {}).get("role") or "").upper()
-    dev_modes = {"development", "dev", "test", "local"}
-    if APP_MODE not in dev_modes and role not in {"FACULTY", "ADMIN", "GENERALIST"}:
-        raise HTTPException(status_code=403, detail="Not authorized to send test emails.")
-
     target = payload.email.strip()
     if "@" not in target:
         raise HTTPException(status_code=400, detail="A valid email address is required.")
@@ -568,22 +596,22 @@ def test_platform_email(
     }
 
 
-# --- Class Sessions & Google Meet Integration ---
+# --- Class Sessions & Meeting Links ---
 
 
 @app.get("/api/classes")
 def list_classes(
     batch: Optional[str] = None,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     List scheduled lectures and meetings.
     If student is authenticated, filters by student's batch.
     """
     with connect() as db:
-        rows = db.execute(
+        rows = [class_for_display(dict(r)) for r in db.execute(
             "SELECT * FROM class_sessions ORDER BY class_date, weekday, start_time"
-        ).fetchall()
+        ).fetchall()]
 
         result = []
         role = str((current_user or {}).get("role") or "").upper()
@@ -593,9 +621,6 @@ def list_classes(
             result = list_student_class_sessions(current_user, [dict(r) for r in rows])
             if batch:
                 result = [c for c in result if batches_compatible(c.get("batch"), batch)]
-            for c in result:
-                if c.get("google_meet_url"):
-                    c["launch_info"] = build_meeting_launch_url(c["google_meet_url"], current_user)
             return result
         if current_user and role == "FACULTY" and not is_generalist_user(current_user):
             faculty_subjects = {s.lower() for s in list_subjects_for_user(current_user)}
@@ -611,20 +636,8 @@ def list_classes(
                 mapped = any(subject_name == allowed or allowed in subject_name or subject_name in allowed for allowed in faculty_subjects)
                 if not named and not mapped:
                     continue
-            if c.get("google_meet_url"):
-                c["launch_info"] = build_meeting_launch_url(c["google_meet_url"], current_user)
             result.append(c)
         return result
-
-
-def _sessions_with_meet_links(sessions: list[dict], current_user: Optional[dict]) -> list[dict]:
-    result = []
-    for session in sessions:
-        item = dict(session)
-        if item.get("google_meet_url"):
-            item["launch_info"] = build_meeting_launch_url(item["google_meet_url"], current_user)
-        result.append(item)
-    return result
 
 
 def _session_occurs_today(session: dict, weekday: str, ymd: str) -> bool:
@@ -703,7 +716,7 @@ def _student_today_rhythm(current_user: dict, rows: list[dict], enrolled_classes
 def student_timetable(current_user: dict = Depends(require_student)):
     with connect() as db:
         apply_ingested_student_profile(db, current_user)
-        rows = [dict(r) for r in db.execute(
+        rows = [class_for_display(dict(r)) for r in db.execute(
             "SELECT * FROM class_sessions ORDER BY class_date, weekday, start_time"
         ).fetchall()]
         
@@ -720,8 +733,7 @@ def student_timetable(current_user: dict = Depends(require_student)):
             
     enrollments = subscriptions_for_user(current_user) or student_enrollments(current_user)
 
-    enrolled = list_student_class_sessions(current_user, rows)
-    classes = _sessions_with_meet_links(enrolled, current_user)
+    classes = list_student_class_sessions(current_user, rows)
     today_weekday = datetime.now(TIMEZONE).strftime("%A")
     today_sessions = _student_today_rhythm(current_user, rows, classes)
 
@@ -755,20 +767,8 @@ def student_dashboard(current_user: dict = Depends(require_student)):
     }
 
 
-def _assert_student_attendance_access(student_id: str, current_user: Optional[dict]) -> None:
-    if not current_user:
-        raise HTTPException(status_code=401, detail="Sign in required")
-    role = str(current_user.get("role") or "").upper()
-    if role == "FACULTY":
-        return
-    allowed = {
-        str(current_user.get("id") or ""),
-        str(current_user.get("roll_no") or ""),
-        str(current_user.get("roster_id") or ""),
-        str(current_user.get("student_id") or ""),
-    }
-    allowed = {x for x in allowed if x and x != "None"}
-    if student_id not in allowed:
+def _assert_student_attendance_access(student_id: str, current_user: dict) -> None:
+    if not _is_faculty(current_user) and student_id not in _own_student_ids(current_user):
         raise HTTPException(status_code=403, detail="Cannot view another student's attendance")
 
 
@@ -783,46 +783,43 @@ def student_attendance_me(current_user: dict = Depends(require_student)):
 @app.get("/api/student/attendance/{student_id}")
 def student_attendance_by_id(
     student_id: str,
-    current_user: dict = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """Subject-wise attendance breakdown and overall aggregate for student dashboards."""
     _assert_student_attendance_access(student_id, current_user)
     return get_student_attendance(student_id=student_id, current_user=current_user)
 
 
-@app.get("/api/classes/{session_id}/meet-link")
-def get_session_meet_link(
+class MeetingLinkUpdate(BaseModel):
+    meeting_url: str  # empty removes the link
+
+
+@app.put("/api/classes/{session_id}/meeting-link")
+def set_meeting_link(
     session_id: int,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    payload: MeetingLinkUpdate,
+    current_user: dict = Depends(require_faculty),
 ):
-    """
-    Returns personalized Google Meet launch link passing student Microsoft/institutional
-    identity and enforcing strict host controls for faculty.
-    """
-    meet_info = meeting_for(session_id)
-    launch_info = build_meeting_launch_url(meet_info["meeting_url"], current_user)
-    return {
-        "session_id": session_id,
-        "meeting_url": meet_info["meeting_url"],
-        "launch_url": launch_info["url"],
-        "is_host": launch_info["is_host"],
-        "role_badge": launch_info["role_badge"],
-        "host_controls": meet_info.get("host_controls"),
-        "controls_notice": launch_info.get("controls"),
-    }
-
-
-@app.post("/api/classes/{session_id}/create-google-meet")
-def create_class_google_meet(session_id: int):
-    """Create or retrieve Google Meet space with strict host controls."""
-    return meeting_for(session_id)
+    """Add, change or remove the meeting link on a class."""
+    url = _meeting_url_or_reject(payload.meeting_url)
+    with connect() as db:
+        changed = db.execute(
+            "UPDATE class_sessions SET meeting_url = ?, updated_at = ? WHERE id = ?", (url, now(), session_id)
+        ).rowcount
+    if not changed:
+        raise HTTPException(404, "Class session not found")
+    return {"session_id": session_id, "meeting_url": url, "meeting_service": meeting_service(url)}
 
 
 @app.post("/api/classes/sudden")
-def create_sudden_class(payload: dict, background_tasks: BackgroundTasks):
+def create_sudden_class(
+    payload: dict,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(require_faculty),
+):
     """
     Schedule a sudden replacement lecture:
-    - Generates instant Google Meet space with faculty as sole host
+    - Saves the meeting link if faculty gave one
     - Records class session in database
     - Dispatches urgent email alerts to the batch in the background
     """
@@ -834,15 +831,7 @@ def create_sudden_class(payload: dict, background_tasks: BackgroundTasks):
     batch = payload.get("batch") or "All Batches"
     faculty_name = payload.get("faculty_name") or "Priya Menon"
 
-    # Generate Google Meet space
-    creds = saved_credentials()
-    meet_data = create_meeting_space(
-        credentials_json_str=creds,
-        faculty_email=payload.get("faculty_email") or "priya.menon@college.edu",
-        subject=payload.get("subject"),
-    )
-    meeting_url = meet_data["meeting_url"]
-    space_id = meet_data["space_id"]
+    meeting_url = _meeting_url_or_reject(str(payload.get("meeting_url") or ""))
 
     stamp = now()
     date_str = payload.get("class_date")
@@ -855,9 +844,8 @@ def create_sudden_class(payload: dict, background_tasks: BackgroundTasks):
         cursor = db.execute(
             """INSERT INTO class_sessions(
                 class_date, weekday, start_time, end_time, subject, batch, faculty_name,
-                duration_minutes, reminder_minutes, status, google_meet_space_id, google_meet_url,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?, ?)""",
+                duration_minutes, reminder_minutes, status, meeting_url, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?, ?)""",
             (
                 payload.get("class_date"),
                 weekday,
@@ -868,7 +856,6 @@ def create_sudden_class(payload: dict, background_tasks: BackgroundTasks):
                 faculty_name,
                 payload.get("duration_minutes", 60),
                 payload.get("reminder_minutes", 15),
-                space_id,
                 meeting_url,
                 stamp,
                 stamp,
@@ -900,7 +887,6 @@ def create_sudden_class(payload: dict, background_tasks: BackgroundTasks):
         "status": "success",
         "session_id": session_id,
         "meeting_url": meeting_url,
-        "host_controls": meet_data["host_controls"],
         "emails_queued": len(recipients_for_subject_batch(payload.get("subject"), batch)),
     }
 
@@ -911,7 +897,7 @@ def create_sudden_class(payload: dict, background_tasks: BackgroundTasks):
 @app.get("/api/subjects")
 @app.get("/api/timetable/subjects")
 def list_ingested_subjects(
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """Course subjects from persisted timetable roster, scoped to the signed-in user."""
     role = str((current_user or {}).get("role") or "").upper()
@@ -931,11 +917,18 @@ def list_ingested_subjects(
 @app.get("/api/timetable/batches")
 def list_batches_for_ingested_subject(
     subject: str,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """Batches linked to a course subject in the ingested timetable roster."""
     if not (subject or "").strip():
         return {"subject": subject, "batches": []}
+    if not _is_faculty(current_user):
+        own = {
+            preferred_batch_label(item["batch"])
+            for item in student_enrollments(current_user)
+            if str(item.get("batch") or "").strip() and subjects_compatible(subject, item.get("subject"))
+        }
+        return {"subject": subject, "batches": sorted(own)}
     role = str((current_user or {}).get("role") or "").upper()
     query_user = current_user or {}
     if is_generalist_user(current_user) or role in {"ADMIN", "GENERALIST", "TEST"}:
@@ -946,7 +939,7 @@ def list_batches_for_ingested_subject(
 
 @app.get("/api/roster/status")
 def get_roster_status(
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     status = roster_status()
     if current_user:
@@ -986,12 +979,11 @@ def _persist_schedule_events(db, parsed, filename: str, schedule_type: str, effe
         if _session_exists(db, item):
             skipped += 1
             continue
-        code = create_meeting_space(subject=item.subject)
         db.execute(
             """INSERT INTO class_sessions(
                 timetable_id, class_date, weekday, start_time, end_time, subject,
-                batch, faculty_name, google_meet_space_id, google_meet_url, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                batch, faculty_name, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 tt_id,
                 effective_date,
@@ -1001,8 +993,6 @@ def _persist_schedule_events(db, parsed, filename: str, schedule_type: str, effe
                 item.subject,
                 item.batch,
                 item.faculty_name,
-                code["space_id"],
-                code["meeting_url"],
                 stamp,
                 stamp,
             ),
@@ -1013,7 +1003,10 @@ def _persist_schedule_events(db, parsed, filename: str, schedule_type: str, effe
 
 
 @app.post("/api/ingest/master-data")
-async def ingest_master_data_file(file: UploadFile = File(...)):
+async def ingest_master_data_file(
+    file: UploadFile = File(...),
+    current_user: dict = Depends(require_faculty),
+):
     if not file.filename or not file.filename.lower().endswith((".xlsx", ".xlsm")):
         raise HTTPException(400, "Please upload Master Data.xlsx.")
     path = _save_upload(file)
@@ -1031,6 +1024,57 @@ async def ingest_master_data_file(file: UploadFile = File(...)):
     }
 
 
+def _read_or_reject(filename: str, read):
+    """Run a spreadsheet parser; a file it can't read is the uploader's problem, not a crash."""
+    try:
+        return read()
+    except Exception as exc:
+        logger.warning("Could not read uploaded file: %s", type(exc).__name__)
+        raise HTTPException(400, f"{filename} could not be read. Your existing classes were not changed.") from exc
+
+
+def _class_key(row) -> tuple:
+    return tuple(
+        str(row[key] or "").strip().lower() for key in ("weekday", "start_time", "subject", "batch", "faculty_name")
+    )
+
+
+def _saved_meeting_links(db) -> dict:
+    rows = db.execute("SELECT * FROM class_sessions WHERE meeting_url IS NOT NULL").fetchall()
+    return {_class_key(row): row["meeting_url"] for row in rows}
+
+
+def _restore_meeting_links(db, links: dict) -> None:
+    """Uploading a timetable recreates every class; an unchanged class keeps its link."""
+    for row in db.execute("SELECT * FROM class_sessions").fetchall() if links else []:
+        if url := links.get(_class_key(row)):
+            db.execute("UPDATE class_sessions SET meeting_url = ? WHERE id = ?", (url, row["id"]))
+
+
+def _check_classes(classes: list) -> None:
+    """Reject the whole timetable if it has no classes or any class is unusable."""
+    if not classes:
+        raise HTTPException(400, "No classes were found in this timetable. Your existing classes were not changed.")
+    days = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+    problems = []
+    for item in classes:
+        row = item if isinstance(item, dict) else vars(item)
+        subject = str(row.get("subject") or "").strip()
+        times = [str(row.get(key) or "") for key in ("start_time", "end_time")]
+        where = f"{row.get('weekday') or 'Unknown day'} {'-'.join(times)}"
+        if not subject:
+            problems.append(f"{where}: missing subject")
+        elif str(row.get("weekday") or "").lower() not in days:
+            problems.append(f"{subject}: unknown day")
+        elif not all(re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", value) for value in times):
+            problems.append(f"{where} {subject}: invalid time")
+    if problems:
+        more = f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""
+        raise HTTPException(
+            400, f"Fix these and upload again: {'; '.join(problems[:5])}{more}. Your existing classes were not changed."
+        )
+
+
 @app.post("/api/ingest/time-table")
 @app.post("/api/timetables/upload")
 @app.post("/api/ingest-timetable")
@@ -1039,40 +1083,60 @@ async def upload_timetable(
     master_file: Optional[UploadFile] = File(None),
     schedule_type: str = Form("weekly"),
     effective_date: str | None = Form(None),
+    current_user: dict = Depends(require_faculty),
 ):
-    with connect() as db:
-        db.execute("DELETE FROM class_sessions;")
-
+    """
+    Replace the timetable. Every file is read and checked before anything is changed,
+    and the old classes are only removed in the same step that adds the new ones.
+    """
     if not file.filename or not file.filename.lower().endswith((".xlsx", ".xlsm")):
         raise HTTPException(400, "Please upload a valid .xlsx or .xlsm timetable.")
+    has_master = bool(master_file and master_file.filename)
+    if has_master and not master_file.filename.lower().endswith((".xlsx", ".xlsm")):
+        raise HTTPException(400, "Master Data must be an .xlsx or .xlsm file.")
     path = _save_upload(file)
-    master_path = None
-    if master_file and master_file.filename:
-        if not master_file.filename.lower().endswith((".xlsx", ".xlsm")):
-            raise HTTPException(400, "Master Data must be an .xlsx or .xlsm file.")
-        master_path = _save_upload(master_file)
+    master_path = _save_upload(master_file) if has_master else path
 
-    engine_master = ingest_master_data(master_path or path, (master_file.filename if master_file else file.filename) or "")
-    engine_schedule = ingest_time_table(path, file.filename)
-    parsed = parse_timetable(path)
-    if not parsed:
-        parsed = engine_schedule.get("events") or []
-    students = parse_student_roster(master_path or path)
-    allocations = parse_batch_allocation(master_path or path)
-    engine_people = roster_people_for_persist()
-    if not parsed and not students and not allocations and not engine_people and not (engine_schedule.get("events") or []):
-        raise HTTPException(400, "No valid lecture entries or student roster rows detected.")
+    parsed = _read_or_reject(
+        file.filename, lambda: parse_timetable(path) or parse_time_table_sheet(path, "Sheet1")
+    )
+    _check_classes(parsed)
+    students, allocations = _read_or_reject(
+        master_file.filename if has_master else file.filename,
+        lambda: (
+            parse_student_roster(master_path),
+            parse_batch_allocation(master_path),
+            parse_students_testng(master_path),
+            parse_batch_allocation_matrix(master_path),
+        )[:2],
+    )
 
     stamp = now()
-    with connect() as db:
-        students_saved = persist_student_roster(db, students, stamp) if students else 0
-        if allocations:
-            students_saved += persist_student_roster(db, allocations, stamp)
-        if engine_people:
-            students_saved += persist_student_roster(db, engine_people, stamp)
-        added, skipped, _tt_id = _persist_schedule_events(
-            db, parsed, file.filename, schedule_type, effective_date, stamp
-        ) if parsed else (0, 0, 0)
+    previous_store = STORE_PATH.read_bytes() if STORE_PATH.exists() else None
+    try:
+        engine_master = ingest_master_data(master_path, master_file.filename if has_master else file.filename)
+        ingest_time_table(path, file.filename)
+        engine_people = roster_people_for_persist()
+        students_saved = 0
+        with connect() as db:
+            for people in (students, allocations, engine_people):
+                if people:
+                    students_saved += persist_student_roster(db, people, stamp)
+        # Saving the roster commits, so the classes are replaced last, in their own transaction.
+        with connect() as db:
+            links = _saved_meeting_links(db)
+            db.execute("DELETE FROM class_sessions")
+            added, skipped, _tt_id = _persist_schedule_events(
+                db, parsed, file.filename, schedule_type, effective_date, stamp
+            )
+            _restore_meeting_links(db, links)
+    except Exception as exc:
+        if previous_store is None:
+            STORE_PATH.unlink(missing_ok=True)
+        else:
+            STORE_PATH.write_bytes(previous_store)
+        logger.exception("Timetable upload failed")
+        raise HTTPException(500, "The timetable could not be saved. Your existing classes were not changed.") from exc
 
     return {
         "status": "success",
@@ -1103,7 +1167,7 @@ async def upload_lecture_notes(
     subject: str = Form(...),
     specialization: Optional[str] = Form(None),
     file: UploadFile = File(...),
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(require_faculty),
 ):
     """Faculty uploads lecture notes and notifies enrolled students across batches."""
     if not file.filename:
@@ -1156,7 +1220,7 @@ async def upload_lecture_notes(
 def list_lecture_notes(
     subject: Optional[str] = None,
     specialization: Optional[str] = None,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     with connect() as db:
         sql = "SELECT * FROM lecture_notes WHERE 1=1"
@@ -1185,12 +1249,13 @@ def list_lecture_notes(
 
 
 @app.get("/api/notes/{note_id}/file")
-def download_lecture_note(note_id: int):
+def download_lecture_note(note_id: int, current_user: dict = Depends(get_current_user)):
     with connect() as db:
         row = db.execute("SELECT * FROM lecture_notes WHERE id = ?", (note_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Lecture note not found.")
         note = dict(row)
+    _require_access(_is_faculty(current_user) or note_visible_to_student(note, current_user))
     path = Path(note["file_path"])
     if not path.exists():
         raise HTTPException(404, "Lecture note file is missing on disk.")
@@ -1219,7 +1284,7 @@ class AssignmentUpdate(BaseModel):
 @app.get("/api/assignments")
 def list_assignments(
     batch: Optional[str] = None,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     List assignments.
@@ -1369,7 +1434,7 @@ async def create_assignment(
     deadline: str = Form(...),
     description: Optional[str] = Form(None),
     assignment_file: Optional[UploadFile] = File(None),
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(require_faculty),
 ):
     """
     Faculty creates a new assignment portal, optionally attaching a reference file
@@ -1413,12 +1478,13 @@ async def create_assignment(
 
 
 @app.get("/api/assignments/{assignment_id}/file")
-def download_assignment_reference(assignment_id: int):
+def download_assignment_reference(assignment_id: int, current_user: dict = Depends(get_current_user)):
     with connect() as db:
         row = db.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Assignment not found.")
         item = dict(row)
+    _require_access(_is_faculty(current_user) or assignment_visible_to_student(item, current_user))
     path_value = item.get("reference_file_path")
     if not path_value:
         raise HTTPException(404, "No reference file is attached to this assignment.")
@@ -1436,7 +1502,7 @@ def download_assignment_reference(assignment_id: int):
 def update_assignment(
     assignment_id: int,
     payload: AssignmentUpdate,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(require_faculty),
 ):
     """
     Faculty edits existing assignment portal to dynamically extend or change deadlines,
@@ -1471,7 +1537,7 @@ def update_assignment(
 
 
 @app.delete("/api/assignments/{assignment_id}")
-def delete_assignment(assignment_id: int):
+def delete_assignment(assignment_id: int, current_user: dict = Depends(require_faculty)):
     with connect() as db:
         db.execute("DELETE FROM submissions WHERE assignment_id = ?", (assignment_id,))
         db.execute("DELETE FROM assignment_reminder_logs WHERE assignment_id = ?", (assignment_id,))
@@ -1484,15 +1550,22 @@ async def submit_assignment(
     assignment_id: int,
     file: UploadFile = File(...),
     student_id: Optional[str] = Form(None),
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(require_student),
 ):
     """Submit student assignment file with instant validation and disk persistence."""
-    sid = student_id or (str(current_user.get("id")) if current_user else "std-001")
+    if student_id and student_id not in _own_student_ids(current_user):
+        raise HTTPException(403, "You can only submit your own work.")
+    with connect() as db:
+        row = db.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Assignment not found")
+    _require_access(assignment_visible_to_student(dict(row), current_user))
+    sid = str(current_user["id"])
     return save_student_submission(assignment_id, sid, file)
 
 
 @app.get("/api/assignments/{assignment_id}/submissions")
-def get_submissions(assignment_id: int):
+def get_submissions(assignment_id: int, current_user: dict = Depends(require_faculty)):
     with connect() as db:
         rows = db.execute(
             """SELECT sub.*, COALESCE(s.name, u.name, 'Student ' || sub.student_id) as student_name,
@@ -1508,7 +1581,7 @@ def get_submissions(assignment_id: int):
 
 
 @app.get("/api/assignments/{assignment_id}/export")
-def export_assignment_zip(assignment_id: int):
+def export_assignment_zip(assignment_id: int, current_user: dict = Depends(require_faculty)):
     zip_path, filename = create_assignment_zip_archive(assignment_id)
     return FileResponse(
         zip_path,
@@ -1583,18 +1656,18 @@ class AttendanceOverride(BaseModel):
 @app.post("/api/attendance/check-in")
 def attendance_check_in(
     payload: AttendanceCheckIn,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(require_student),
 ):
     """
-    Called when a student clicks 'Join Google Meet as Student'.
+    Called when a student clicks 'Join' on a class.
     Upserts their attendance record as 'Present' with the current timestamp.
     """
     stamp = now()
 
-    # Resolve student info from token if available
-    sid = payload.student_id or (str(current_user.get("id")) if current_user else None)
-    if not sid:
-        raise HTTPException(400, "student_id is required")
+    # Students can only check themselves in; identity comes from the account.
+    sid = str(payload.student_id)
+    if sid not in _own_student_ids(current_user):
+        raise HTTPException(403, "You can only check in as yourself.")
 
     with connect() as db:
         session = db.execute(
@@ -1604,25 +1677,11 @@ def attendance_check_in(
             raise HTTPException(404, "Class session not found")
         session_dict = dict(session)
 
-        # Resolve student name
-        student_name = payload.student_name
-        if not student_name and current_user:
-            student_name = current_user.get("name")
-        if not student_name:
-            row = db.execute(
-                "SELECT name FROM students WHERE id = ? UNION SELECT name FROM users WHERE id = ? LIMIT 1",
-                (sid, sid),
-            ).fetchone()
-            student_name = row[0] if row else f"Student {sid}"
+        _require_access(enrollment_matches_session(session_dict, current_user))
+        student_name = current_user.get("name") or f"Student {sid}"
+        batch_id = current_user.get("batch_id") or session_dict.get("batch", "")
 
-        # Resolve batch_id
-        batch_id = payload.batch_id
-        if not batch_id and current_user:
-            batch_id = current_user.get("batch_id")
-        if not batch_id:
-            batch_id = session_dict.get("batch", "")
-
-        subject = payload.subject or session_dict.get("subject", "")
+        subject = session_dict.get("subject", "")
 
         db.execute(
             """INSERT INTO attendance_records (student_id, student_name, batch_id, class_id, subject, status, timestamp, verified_by_faculty)
@@ -1675,12 +1734,13 @@ def _build_student_attendance_heatmap(sessions: list, record_map: dict) -> list:
 @app.get("/api/attendance/student/{student_id}")
 def get_student_attendance(
     student_id: str,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """
     Returns subject-wise real-time attendance statistics for a given student.
     Calculates attended classes vs. total classes held and color-coded eligibility percentage.
     """
+    _assert_student_attendance_access(student_id, current_user)
     with connect() as db:
         student = find_ingested_student(
             db,
@@ -1837,7 +1897,7 @@ def get_student_attendance(
 @app.get("/api/attendance/session/{class_id}")
 def get_session_roster(
     class_id: int,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(require_faculty),
 ):
     """
     Returns the full attendance roster for a given class session.
@@ -1901,7 +1961,7 @@ def get_session_roster(
 def override_attendance(
     class_id: int,
     payload: AttendanceOverride,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(require_faculty),
 ):
     """
     Faculty can manually toggle a student's attendance status and save the finalized roster.
@@ -1946,7 +2006,7 @@ def override_attendance(
 
 
 @app.get("/api/attendance/session/{class_id}/export")
-def export_attendance_csv(class_id: int):
+def export_attendance_csv(class_id: int, current_user: dict = Depends(require_faculty)):
     """
     Generates and downloads a formatted CSV attendance report for the class session.
     Columns: Batch, Subject, Student Name, Status, Timestamp.
@@ -2037,7 +2097,7 @@ def _clean_subject_name(raw: Optional[str]) -> str:
 
 @app.get("/api/faculty/attendance/summary")
 def faculty_attendance_summary(
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(require_faculty),
 ):
     """
     Faculty-wide attendance analytics grouped by subject.
@@ -2191,7 +2251,7 @@ def faculty_attendance_summary(
 
 
 @app.post("/api/reminders/trigger")
-def trigger_reminders():
+def trigger_reminders(current_user: dict = Depends(require_faculty)):
     """Manual trigger for scheduled class + assignment email jobs."""
     summary = run_scheduled_email_jobs()
     total = summary.get("class_start_reminders", 0) + summary.get("assignment_reminders", 0)
@@ -2206,13 +2266,28 @@ def trigger_reminders():
 
 
 @app.get("/api/batches")
-def get_batches():
-    return listed_roster_batches()
+def get_batches(current_user: dict = Depends(get_current_user)):
+    batches = listed_roster_batches()
+    if _is_faculty(current_user):
+        return batches
+    # Students only see the batches they are enrolled in, with their own subjects.
+    own: dict[str, set] = {}
+    for item in student_enrollments(current_user):
+        label = str(item.get("batch") or "").strip()
+        if label and not is_all_batches(label):
+            own.setdefault(normalize_batch(label), set()).add(item["subject"])
+    if str(current_user.get("batch_id") or "").strip():
+        own.setdefault(normalize_batch(current_user["batch_id"]), set())
+    return [
+        {**batch, "subject": ",".join(sorted(own[normalize_batch(batch["name"])]))}
+        for batch in batches
+        if normalize_batch(batch["name"]) in own
+    ]
 
 
 @app.get("/api/people")
 def get_people(
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     role = str((current_user or {}).get("role") or "").upper()
     if current_user and role == "STUDENT":
@@ -2276,11 +2351,16 @@ def _thread_is_visible(thread: dict, current_user: Optional[dict], faculty_rec: 
     if scope == "batch":
         if role == "FACULTY":
             return True
-        user_batch = str(current_user.get("batch_id") or "")
-        thread_batch = str(thread.get("batch_id") or "")
-        if not thread_batch:
+        if uid and uid == str(thread.get("author_id") or ""):
             return True
-        return user_batch == thread_batch or thread_batch in user_batch or user_batch in thread_batch
+        # Their own batch, or a subject and batch they are enrolled in.
+        thread_batch = str(thread.get("batch_id") or "").strip()
+        user_batch = str(current_user.get("batch_id") or "").strip()
+        if not thread_batch or (user_batch and batches_compatible(user_batch, thread_batch)):
+            return True
+        return bool(thread.get("subject")) and enrollment_matches_session(
+            {"subject": thread["subject"], "batch": thread_batch}, current_user
+        )
     if scope == "private":
         author_id = str(thread.get("author_id") or "")
         recip = thread.get("recipient_faculty_id")
@@ -2353,7 +2433,7 @@ def _dispatch_thread_emails(thread: dict, poster_name: str, poster_role: str, pr
 @app.get("/api/threads")
 def list_threads(
     scope_type: Optional[str] = None,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     faculty_rec = _resolve_faculty_record(current_user)
     with connect() as db:
@@ -2388,7 +2468,7 @@ def list_threads(
 def create_thread(
     payload: ThreadCreate,
     background_tasks: BackgroundTasks,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     scope = str(payload.scope_type or "public").lower()
     if scope not in ("public", "batch", "private"):
@@ -2397,6 +2477,12 @@ def create_thread(
         raise HTTPException(400, "batch_id is required for batch-scoped threads")
     if scope == "private" and not payload.recipient_faculty_id:
         raise HTTPException(400, "recipient_faculty_id is required for private faculty DMs")
+    if scope == "batch":
+        _require_access(
+            _thread_is_visible(
+                {"scope_type": scope, "batch_id": payload.batch_id, "subject": payload.subject}, current_user, None
+            )
+        )
 
     author_id = str(current_user.get("id")) if current_user else None
     author_name = (current_user.get("name") if current_user else None) or "Member"
@@ -2441,7 +2527,7 @@ def create_thread(
 @app.get("/api/threads/{thread_id}")
 def get_thread(
     thread_id: int,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     faculty_rec = _resolve_faculty_record(current_user)
     with connect() as db:
@@ -2475,7 +2561,7 @@ def post_thread_message(
     thread_id: int,
     payload: ThreadMessageCreate,
     background_tasks: BackgroundTasks,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     body = (payload.body or "").strip()
     if not body:
@@ -2727,7 +2813,7 @@ class AiEmailDraftPayload(BaseModel):
 @app.post("/api/ai/ask")
 def ai_ask_study(
     payload: AiAskPayload,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """Grounded study Q&A using lecture notes and assignment context."""
     query = (payload.query or "").strip()
@@ -2753,7 +2839,7 @@ def ai_ask_study(
 @app.post("/api/ai/draft-email")
 def ai_draft_email(
     payload: AiEmailDraftPayload,
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     bullets = (payload.bullets or "").strip()
     if not bullets:
@@ -2772,7 +2858,7 @@ def ai_draft_email(
 async def tools_convert_file(
     file: UploadFile = File(...),
     target_format: str = Form(...),
-    current_user: Optional[dict] = Depends(get_optional_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """Convert .docx ↔ .pdf and return a download."""
     if not current_user:

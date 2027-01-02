@@ -9,6 +9,7 @@ import re
 from typing import Any, Optional
 
 from ..db import connect
+from .roster import assignment_visible_to_student, note_visible_to_student
 
 logger = logging.getLogger("openclass.ai")
 
@@ -55,12 +56,17 @@ def gather_study_context(
         if subject:
             sql += " WHERE subject = ?"
             params.append(subject)
-        sql += " ORDER BY id DESC LIMIT ?"
-        params.append(max_notes)
+        sql += " ORDER BY id DESC"
         notes = [dict(r) for r in db.execute(sql, params).fetchall()]
 
-        assign_sql = "SELECT id, title, subject, batch_id, deadline, description FROM assignments ORDER BY deadline ASC LIMIT ?"
-        assignments = [dict(r) for r in db.execute(assign_sql, (max_assignments,)).fetchall()]
+        assign_sql = "SELECT id, title, subject, batch_id, deadline, description FROM assignments ORDER BY deadline ASC"
+        assignments = [dict(r) for r in db.execute(assign_sql).fetchall()]
+
+    if str((current_user or {}).get("role") or "").upper() != "FACULTY":
+        notes = [n for n in notes if note_visible_to_student(n, current_user)]
+        assignments = [a for a in assignments if assignment_visible_to_student(a, current_user)]
+    notes = notes[:max_notes]
+    assignments = assignments[:max_assignments]
 
     for note in notes:
         subj = _clean_subject_name(note.get("subject"))

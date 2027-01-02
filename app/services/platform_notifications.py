@@ -126,38 +126,36 @@ def build_assignment_published_html(assignment: dict) -> str:
     )
 
 
-def build_class_scheduled_html(session: dict, meet_url: Optional[str] = None) -> str:
+# Meeting links are only for signed-in users, so emails never contain them.
+JOIN_IN_OPENCLASS = "<p>Sign in to Openclass to join the meeting.</p>"
+
+
+def build_class_scheduled_html(session: dict) -> str:
     subj = html.escape(str(session.get("subject") or "Class"))
     batch = html.escape(str(session.get("batch") or "All Batches"))
     when_date = html.escape(str(session.get("class_date") or session.get("weekday") or "Scheduled"))
     start = html.escape(normalize_time_label(session.get("start_time") or "") or "—")
     end = html.escape(normalize_time_label(session.get("end_time") or "") or "")
     faculty = html.escape(str(session.get("faculty_name") or "Course faculty"))
-    link = html.escape(str(meet_url or session.get("google_meet_url") or ""))
-    link_block = (
-        f'<p><a href="{link}">Join Google Meet</a></p>' if link else "<p>Meeting link will be shared in Openclass.</p>"
-    )
     time_line = f"{start}" + (f" – {end}" if end and end != "—" else "")
     return (
         f"<p>A live class session was scheduled in <strong>Openclass</strong>.</p>"
         f"<p><strong>{subj}</strong> · {batch}</p>"
         f"<p>When: {when_date} at {time_line}<br>Faculty: {faculty}</p>"
-        f"{link_block}"
+        f"{JOIN_IN_OPENCLASS}"
         f'<p style="font-size:11px;color:#64748b;">This notice remains useful until the session ends.</p>'
     )
 
 
-def build_class_start_reminder_html(session: dict, meet_url: Optional[str] = None) -> str:
+def build_class_start_reminder_html(session: dict) -> str:
     subj = html.escape(str(session.get("subject") or "Class"))
     start = html.escape(normalize_time_label(session.get("start_time") or "") or "soon")
     faculty = html.escape(str(session.get("faculty_name") or "Faculty"))
-    link = html.escape(str(meet_url or session.get("google_meet_url") or ""))
-    link_block = f'<p><strong><a href="{link}">Join now — Google Meet</a></strong></p>' if link else ""
     return (
         f'<p style="font-size:12px;color:#b45309;font-weight:700;">⏱ Time-sensitive — valid for this session only</p>'
         f"<p>Your class <strong>{subj}</strong> starts in about <strong>5 minutes</strong> ({start} IST).</p>"
         f"<p>Host: {faculty}</p>"
-        f"{link_block}"
+        f"{JOIN_IN_OPENCLASS}"
     )
 
 

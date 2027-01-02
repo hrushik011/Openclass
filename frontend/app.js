@@ -27,6 +27,8 @@
     loading: false,
     startup: null, // null | "loading" | "error", while a saved session is being restored
     startupError: "",
+    googleStatus: null, // GET /api/google/status, for people allowed to connect Google Meet
+    googleResult: "", // outcome of the last connection attempt
     loginStep: "email", // "email" | "password"
     loginEmail: "",
     loginPassword: "",
@@ -100,6 +102,37 @@
     if (state.token) h.Authorization = `Bearer ${state.token}`;
     return h;
   }
+
+  // Plain links can't send the login token, so fetch the file and save it from memory.
+  async function downloadWithLogin(url, fallbackName) {
+    try {
+      const res = await fetch(url, { headers: authHeadersOnly() });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.detail || "Download failed");
+      }
+      const header = res.headers.get("Content-Disposition") || "";
+      const encoded = header.match(/filename\*=utf-8''([^;]+)/i);
+      const plain = header.match(/filename="([^"]+)"/i);
+      const blobUrl = URL.createObjectURL(await res.blob());
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = encoded ? decodeURIComponent(encoded[1]) : (plain ? plain[1] : (fallbackName || "download"));
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    } catch (e) {
+      showToast(`Error: ${e.message}`);
+    }
+  }
+
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest && event.target.closest('a[download][href^="/api/"]');
+    if (!link) return;
+    event.preventDefault();
+    downloadWithLogin(link.getAttribute("href"), link.getAttribute("download"));
+  }, true); // capture phase: modals stop clicks from bubbling up
 
   function applyTheme() {
     const theme = state.theme === "dark" ? "dark" : "light";
@@ -675,6 +708,13 @@
       // Clean the URL
       window.history.replaceState({}, document.title, window.location.pathname);
     }
+    // Result of connecting the Google Meet account (set by /auth/google/callback)
+    const googleResult = urlParams.get("google");
+    if (googleResult) {
+      state.googleResult = googleResult;
+      if (state.token) state.currentTab = "Workspace Settings";
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
     // Clean ms_sso=1 from URL if login succeeded
     if (urlParams.get("ms_sso") && state.token) {
       window.history.replaceState({}, document.title, window.location.pathname);
@@ -803,6 +843,8 @@
       state.attendanceRoster = null;
       state.studentAttendance = null;
       state.facultyAttendance = null;
+      state.googleStatus = null;
+      state.googleResult = "";
       state.enrollments = [];
       state.todayClasses = [];
       state.threads = [];
@@ -861,7 +903,7 @@
     },
 
     async loadFacultyAttendanceSummary(opts) {
-      if (!state.token) return;
+      if (!state.token || String(state.user?.role || "").toUpperCase() !== "FACULTY") return;
       try {
         const res = await fetch("/api/faculty/attendance/summary", {
           headers: api.headers(), ...opts
@@ -1317,9 +1359,31 @@
       }
     },
 
+    async loadGoogleStatus() {
+      try {
+        const res = await fetch("/api/google/status", { headers: api.headers() });
+        state.googleStatus = res.ok ? await res.json() : { can_connect: false };
+      } catch (e) {
+        state.googleStatus = { can_connect: false };
+      }
+      if (state.currentTab === "Workspace Settings" && state.googleStatus.can_connect) render();
+    },
+
+    async connectGoogle() {
+      try {
+        const res = await fetch("/api/google/connect", { method: "POST", headers: api.headers() });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Could not start the Google connection");
+        window.location.href = data.url;
+      } catch (e) {
+        showToast(`Error: ${e.message}`);
+      }
+    },
+
     async scheduleSuddenClass(payload) {
-      state.loading = true;
-      render();
+      // Drawing the page again (pop-up messages do too) would empty the form, so errors show inside it.
+      const submitBtn = document.querySelector("#form-sudden-class button[type=submit]");
+      if (submitBtn) submitBtn.disabled = true;
       try {
         const res = await fetch("/api/classes/sudden", {
           method: "POST",
@@ -1328,14 +1392,14 @@
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Scheduling failed");
-        showToast(`Sudden lecture scheduled · Google Meet space active · Enrolled batch notified!`);
+        showToast(`Sudden lecture scheduled · ${data.meeting_url ? "Meeting link added" : "No meeting link yet"}`);
         state.activeModal = null;
         await api.loadDashboardData();
-      } catch (e) {
-        showToast(`Error: ${e.message}`);
-      } finally {
-        state.loading = false;
         render();
+      } catch (e) {
+        const errorText = document.getElementById("sudden-class-error");
+        if (errorText) errorText.textContent = e.message;
+        if (submitBtn) submitBtn.disabled = false;
       }
     },
 
@@ -1448,22 +1512,21 @@
       }
     },
 
-    async launchMeet(sessionId) {
-      try {
-        const res = await fetch(`/api/classes/${sessionId}/meet-link`, {
-          headers: api.headers()
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Could not retrieve Meet link");
-        window.open(data.launch_url, "_blank");
-        showToast(`Launching Google Meet (${data.role_badge}) · ${data.controls_notice}`);
-      } catch (e) {
-        showToast(`Meet Error: ${e.message}`);
-      }
+    async saveMeetingLink(sessionId, meetingUrl) {
+      const res = await fetch(`/api/classes/${sessionId}/meeting-link`, {
+        method: "PUT",
+        headers: api.headers(),
+        body: JSON.stringify({ meeting_url: meetingUrl })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Could not save the link");
+      const session = state.classes.find((c) => Number(c.id) === Number(sessionId));
+      if (session) Object.assign(session, { meeting_url: data.meeting_url, meeting_service: data.meeting_service });
+      return data;
     },
 
     async attendanceCheckIn(sessionId, sessionData) {
-      // Called before opening the Google Meet link for students
+      // Called when a student clicks Join
       try {
         const user = state.user || {};
         const sid = String(api.studentId() || "std-001");
@@ -1481,17 +1544,6 @@
       } catch (e) {
         console.warn("Attendance check-in error (non-blocking):", e.message);
       }
-    },
-
-    async launchMeetWithCheckIn(sessionId) {
-      // For students: check in first, then open Meet
-      const isStudent = (state.user && state.user.role && state.user.role.toUpperCase() === "STUDENT") || state.role === "student";
-      if (isStudent) {
-        await api.attendanceCheckIn(sessionId);
-      }
-      const launched = api.launchMeet(sessionId);
-      if (isStudent && state.currentTab === "Dashboard") render();
-      return launched;
     },
 
     async loadSessionRoster(classId) {
@@ -2207,7 +2259,7 @@
     const btnChange = document.getElementById("btn-login-change");
     if (btnChange) btnChange.addEventListener("click", () => showLoginStep("email"));
 
-    // The server has no Google sign-in yet: /auth/google/start only connects Google Meet.
+    // The server has no Google sign-in yet: /api/google/connect only connects Google Meet.
     document.getElementById("btn-sso-google").addEventListener("click", () => {
       state.loginError = "Google sign-in isn't available yet. Use your college email instead.";
       render();
@@ -2461,6 +2513,38 @@
     return escapeHtml(text).replace(/\n/g, "<br>");
   }
 
+  function renderGoogleMeetSettings() {
+    const google = state.googleStatus;
+    if (!google || !google.can_connect) return "";
+    const results = {
+      connected: "Google account connected.",
+      cancelled: "Google connection cancelled.",
+      not_allowed: "Your account is not allowed to connect Google.",
+      invalid: "That connection attempt expired or was already used. Please try again.",
+      failed: "Google could not complete the connection. Please try again.",
+    };
+    const states = {
+      connected: "Connected, but not in use: faculty add meeting links to classes themselves.",
+      not_connected: "Not connected, and not needed: faculty add meeting links to classes themselves.",
+      reconnect: "The connection has expired or was removed. Connect the account again.",
+      unknown: "Could not reach Google to check the connection.",
+      not_ready: `Not ready. Missing on the server: ${(google.missing || []).join(", ")}`,
+    };
+    const result = Object.hasOwn(results, state.googleResult) ? results[state.googleResult] : "";
+    return `
+      <section class="panel settings-section" id="google-meet-settings">
+        <div class="panel-head" style="padding: 14px 18px;"><div class="panel-title">Google Meet</div></div>
+        <div class="settings-body">
+          ${result ? `<p role="status" style="font-size: 12px; font-weight: 600; margin: 0 0 8px;">${result}</p>` : ""}
+          <p style="font-size: 12px; color: var(--oc-muted); margin: 0 0 12px;">${escapeHtml(states[google.state] || states.unknown)}</p>
+          <button type="button" class="primary-btn" id="btn-connect-google" ${google.state === "not_ready" ? "disabled" : ""}>
+            ${google.state === "connected" ? "Connect a different account" : "Connect Google Meet"}
+          </button>
+        </div>
+      </section>
+    `;
+  }
+
   function renderWorkspaceSettings() {
     const user = state.user || {};
     const ws = state.workspaceSettings || {};
@@ -2534,6 +2618,7 @@
               </div>
             </div>
           </section>
+          ${renderGoogleMeetSettings()}
         </div>
 
         <button type="button" class="primary-btn" id="btn-save-workspace-settings" style="margin-top: 16px;">Save workspace settings</button>
@@ -2601,7 +2686,7 @@
           <div>
             <div class="eyebrow">Faculty Portal · Live Academic Control</div>
             <h1 class="hero-title">Coordinate the whole class, <span class="accent">${user.name || "Faculty"}.</span></h1>
-            <p class="hero-copy">Manage rosters, real-time Google Meet spaces with strict host controls, assignment deadlines, and batch notifications.</p>
+            <p class="hero-copy">Manage rosters, Google Meet links, assignment deadlines, and batch notifications.</p>
           </div>
           <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 8px;">
             <div class="date-note">
@@ -2660,7 +2745,7 @@
                 <div class="management-icon">${getIcon("upload", 20)}</div>
                 <div class="management-copy">
                   <strong>Ingest university roster (.xlsx)</strong>
-                  <span>Drop an .xlsx timetable to automatically map lectures, rooms, and Google Meet spaces.</span>
+                  <span>Drop an .xlsx timetable to automatically map lectures and rooms.</span>
                 </div>
                 <button class="secondary-btn" id="btn-open-upload-modal">Upload roster</button>
               </div>
@@ -2729,7 +2814,7 @@
                   ${getIcon("video", 14)}
                   <div>
                     <strong>Schedule sudden class</strong>
-                    <span>Instant Google Meet host link + email in one step.</span>
+                    <span>Add a meeting link and email the batch in one step.</span>
                   </div>
                 </button>
               </div>
@@ -2762,8 +2847,8 @@
             <div class="faculty-note">
               ${getIcon("sparkles", 15)}
               <div>
-                <strong>Strict Host Controls Active</strong>
-                <span>Generated Google Meet links assign faculty as sole host; student privileges to mute others or kick participants are locked.</span>
+                <strong>Meeting links</strong>
+                <span>Add a Google Meet, Teams or Zoom link to a class from your timetable. Students then see a Join button.</span>
               </div>
             </div>
           </div>
@@ -2864,7 +2949,7 @@
         ` : ""}
         <div style="padding: 4px 20px 18px; display: grid; gap: 12px;">
           ${!data ? `<p style="font-size: 11px; color: var(--oc-muted);">Loading live attendance…</p>` : ""}
-          ${data && !subjects.length ? `<p style="font-size: 11px; color: var(--oc-muted);">No subject attendance records yet. Join a Google Meet session to check in.</p>` : ""}
+          ${data && !subjects.length ? `<p style="font-size: 11px; color: var(--oc-muted);">No subject attendance records yet. Join a class meeting to check in.</p>` : ""}
           ${subjects.map((item) => {
             const pct = Number(item.percentage) || 0;
             const colors = attendanceBarColors(pct);
@@ -3146,7 +3231,7 @@
         state.notesSearch = "";
         render();
         if (noteId) {
-          window.open(`/api/notes/${noteId}/file`, "_blank", "noopener,noreferrer");
+          downloadWithLogin(`/api/notes/${noteId}/file`);
         }
         return;
       }
@@ -3247,7 +3332,7 @@
         })}
 
         <div class="dashboard-grid">
-          <!-- Up Next Class Card (with Strict Host Google Meet Integration) -->
+          <!-- Up Next Class Card (with meeting link) -->
           <div class="class-card panel">
             ${upNext ? `
               <div class="class-overline"><span class="live-dot"></span> Up next · ${upNext.weekday || "Today"}</div>
@@ -3256,12 +3341,7 @@
               <div class="class-right">
                 <div class="count-label">starts at</div>
                 <div class="count">${upNext.start_time || "—"}</div>
-                <button class="meet-btn" data-action="launch-meet" data-id="${upNext.id}">
-                  ${getIcon("video", 14)} Join Google Meet as Student
-                </button>
-                <div class="restricted-badge-chip">
-                  ${getIcon("shield", 10)} Restricted Participant Mode · Host controls enforced
-                </div>
+                ${renderJoinLink(upNext) || `<div class="restricted-badge-chip">No meeting link yet</div>`}
               </div>
             ` : `
               <div class="class-overline">Schedule</div>
@@ -3783,6 +3863,13 @@
     `;
   }
 
+  function renderJoinLink(session) {
+    if (!session.meeting_url) return "";
+    return `<a class="meet-btn ${state.role === "faculty" ? "host-mode" : ""}" data-action="join-meeting" data-id="${session.id}"
+      href="${escapeAttr(session.meeting_url)}" target="_blank" rel="noopener noreferrer"
+      title="${escapeAttr(session.meeting_service)}" style="margin-top: 6px; text-decoration: none;">${getIcon("video", 12)} Join</a>`;
+  }
+
   // --- 6. Timetable & Schedule View ---
   function weeklyTimetableTimes(classes) {
     const DEFAULT_AFTERNOON_SLOTS = ["13:30", "14:30", "15:45"];
@@ -3857,9 +3944,8 @@
                           <div style="margin-bottom: 8px;">
                             <strong style="display: block; font-size: 12px; color: var(--oc-text);">${c.subject}</strong>
                             <span style="display: block; font-size: 10px; color: var(--oc-muted);">${c.faculty_name || "Faculty"}${c.batch ? " · " + c.batch : ""}</span>
-                            <button class="meet-btn ${isFaculty ? "host-mode" : ""}" data-action="launch-meet" data-id="${c.id}" style="margin-top: 6px;">
-                              ${getIcon("video", 12)} ${isFaculty ? "Host" : "Join"}
-                            </button>
+                            ${renderJoinLink(c) || `<span style="display: block; font-size: 10px; color: var(--oc-muted); margin-top: 6px;">No meeting link yet</span>`}
+                            ${isFaculty ? `<button class="mini-btn" data-action="edit-meeting-link" data-id="${c.id}" style="margin-top: 4px;">${c.meeting_url ? "Edit link" : "Add meeting link"}</button>` : ""}
                             ${isFaculty ? `<button class="mini-btn" data-action="view-attendance" data-id="${c.id}" style="margin-top: 4px;">Attendance</button>` : ""}
                           </div>
                         `).join("") : `<span style="color: var(--oc-muted); font-size: 11px;">—</span>`}
@@ -4056,6 +4142,8 @@
         return renderSubmissionsViewModal();
       case "sudden_class":
         return renderSuddenClassModal();
+      case "meeting_link":
+        return renderMeetingLinkModal();
       case "upload_timetable":
         return renderUploadTimetableModal();
       case "manage_batches":
@@ -4273,7 +4361,7 @@
           <div class="modal-head">
             <div>
               <h2>Schedule a Sudden Class</h2>
-              <p>Instant Google Meet generation with Strict Host Controls & batch email blast.</p>
+              <p>Schedules the class and emails the batch.</p>
             </div>
             <button class="close-btn" id="btn-close-modal">${getIcon("close", 16)}</button>
           </div>
@@ -4319,11 +4407,11 @@
               </div>
             </div>
 
+            <label class="field-label" for="sudden-meeting-url">Meeting link (optional)</label>
+            <input id="sudden-meeting-url" class="field-input" type="url" placeholder="Google Meet, Teams or Zoom link" />
+            <p id="sudden-class-error" role="alert" style="font-size: 11px; color: #dc2626; margin: 0 0 12px;"></p>
+
             <div class="delivery-options" style="padding: 10px; margin-bottom: 14px;">
-              <label style="display: flex; align-items: center; gap: 8px; font-size: 10px; color: var(--oc-muted); margin-bottom: 6px;">
-                <input type="checkbox" checked disabled />
-                Generate Google Meet space (Strict Faculty Host Controls)
-              </label>
               <label style="display: flex; align-items: center; gap: 8px; font-size: 10px; color: var(--oc-muted);">
                 <input type="checkbox" id="sudden-send-email" checked />
                 Auto-dispatch alert emails to enrolled batch students
@@ -4335,6 +4423,33 @@
               <button type="submit" class="primary-btn" ${state.loading ? "disabled" : ""}>
                 ${state.loading ? `<span class="spinner"></span>` : `${getIcon("video", 13)} Schedule & Dispatch`}
               </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderMeetingLinkModal() {
+    const c = state.modalData || {};
+    return `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal" onclick="event.stopPropagation()">
+          <div class="modal-head">
+            <div>
+              <h2>Meeting link</h2>
+              <p>${escapeHtml([c.subject, c.batch, c.weekday, c.start_time].filter(Boolean).join(" · "))}</p>
+            </div>
+            <button class="close-btn" id="btn-close-modal" aria-label="Close">${getIcon("close", 16)}</button>
+          </div>
+          <form id="form-meeting-link">
+            <label class="field-label" for="meeting-url">Google Meet, Teams or Zoom link</label>
+            <input id="meeting-url" class="field-input" type="url" required placeholder="https://" value="${escapeAttr(c.meeting_url)}" aria-describedby="meeting-url-error" />
+            <p id="meeting-url-error" role="alert" style="font-size: 11px; color: #dc2626; margin: 0 0 12px;"></p>
+            <div class="modal-actions">
+              ${c.meeting_url ? `<button type="button" class="secondary-btn" id="btn-remove-meeting-link">Remove link</button>` : ""}
+              <button type="button" class="secondary-btn" id="btn-cancel-modal">Cancel</button>
+              <button type="submit" class="primary-btn">Save link</button>
             </div>
           </form>
         </div>
@@ -4843,11 +4958,20 @@
       });
     });
 
-    // Meet launch buttons
-    document.querySelectorAll('[data-action="launch-meet"]').forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.dataset.id;
-        await api.launchMeetWithCheckIn(id);
+    // Meeting links: the browser opens the link itself; students are also checked in
+    document.querySelectorAll('[data-action="join-meeting"]').forEach((link) => {
+      link.addEventListener("click", async () => {
+        if (state.role === "faculty") return;
+        await api.attendanceCheckIn(link.dataset.id);
+        if (state.currentTab === "Dashboard") render();
+      });
+    });
+
+    document.querySelectorAll('[data-action="edit-meeting-link"]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.modalData = state.classes.find((c) => Number(c.id) === Number(btn.dataset.id));
+        state.activeModal = "meeting_link";
+        render();
       });
     });
 
@@ -5062,6 +5186,27 @@
     }
 
     // Sudden Class Form
+    const formMeetingLink = document.getElementById("form-meeting-link");
+    if (formMeetingLink) {
+      const save = async (url) => {
+        const buttons = formMeetingLink.querySelectorAll("button");
+        buttons.forEach((b) => { b.disabled = true; });
+        try {
+          await api.saveMeetingLink(state.modalData.id, url);
+          closeModal(); // no pop-up: when it disappears it would empty the next form being filled in
+        } catch (e) {
+          document.getElementById("meeting-url-error").textContent = e.message;
+          buttons.forEach((b) => { b.disabled = false; });
+        }
+      };
+      formMeetingLink.addEventListener("submit", (e) => {
+        e.preventDefault();
+        save(document.getElementById("meeting-url").value.trim());
+      });
+      const removeBtn = document.getElementById("btn-remove-meeting-link");
+      if (removeBtn) removeBtn.addEventListener("click", () => save(""));
+    }
+
     const formSudden = document.getElementById("form-sudden-class");
     if (formSudden) {
       formSudden.addEventListener("submit", (e) => {
@@ -5079,6 +5224,7 @@
           start_time,
           batch,
           duration_minutes,
+          meeting_url: document.getElementById("sudden-meeting-url").value.trim(),
           faculty_name: state.user?.name || "Priya Menon",
           faculty_email: state.user?.email || "priya.menon@college.edu"
         });
@@ -5360,6 +5506,12 @@
   }
 
   function bindWorkspaceSettingsEvents() {
+    if (state.currentTab === "Workspace Settings" && !state.googleStatus) {
+      state.googleStatus = { can_connect: false }; // ask once, not on every render
+      api.loadGoogleStatus();
+    }
+    const connectBtn = document.getElementById("btn-connect-google");
+    if (connectBtn) connectBtn.addEventListener("click", () => api.connectGoogle());
     const saveBtn = document.getElementById("btn-save-workspace-settings");
     if (saveBtn) {
       saveBtn.addEventListener("click", () => {

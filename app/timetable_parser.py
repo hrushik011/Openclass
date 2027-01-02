@@ -6,6 +6,9 @@ from openpyxl import load_workbook
 TIME = re.compile(r'(\d{1,2}[:\.]\d{2})\s*[-–—to]+\s*(\d{1,2}[:\.]\d{2})', re.IGNORECASE)
 ENTRY=re.compile(r"^\s*\d+\)\s*(.+?)\s*$")
 BATCH=re.compile(r"(?:-|–)?\s*(?:Batch|B)\s*(\d+)(?:\s*of\s*\d+)?\s*$",re.IGNORECASE)
+NUMBER_ONLY=re.compile(r"^\s*\d+\)\s*$")
+# "1) Subject", or a line ending in a batch such as "Subject - Batch 2"
+STARTS_CLASS=re.compile(r"^\s*\d+\)|\b(?:Batch|B)\s*\d+(?:\s*of\s*\d+)?\s*\)?\s*$",re.IGNORECASE)
 DAYS=["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"]
 
 @dataclass
@@ -103,22 +106,28 @@ def _parse_timetable_sheet(ws):
         start_time, end_time, time_col = parsed
         for day, cell in zip(DAYS, row[time_col+1:time_col+7]):
             lines = [x.strip() for x in str(cell or '').splitlines() if x.strip()]
-            for i, line in enumerate(lines):
+            i = 0
+            while i < len(lines):
+                line = lines[i]
                 entry = ENTRY.match(line)
-                
-                # Fallback for non-batched courses (like Fixed Income Securities)
-                if not entry:
-                    if not line or line.startswith(('1)', '2)', '3)', '4)', '5)', '6)', '7)')):
-                        continue
-                    subject_name = line
-                    batch_name = None
-                    faculty = lines[i+1] if i+1 < len(lines) else None
-                else:
+                i += 1
+                if entry:
                     course = entry.group(1)
                     batch = BATCH.search(course)
-                    faculty = lines[i+1] if i+1 < len(lines) and not ENTRY.match(lines[i+1]) else None
                     subject_name = BATCH.sub('', course).strip()
                     batch_name = f"Batch {batch.group(1)}" if batch is not None else None
+                elif NUMBER_ONLY.match(line):
+                    continue
+                else:
+                    # Non-batched courses (like Fixed Income Securities)
+                    subject_name = line
+                    batch_name = None
+
+                # The line under a class is its faculty, not another class.
+                faculty = None
+                if i < len(lines) and not STARTS_CLASS.search(lines[i]):
+                    faculty = lines[i]
+                    i += 1
 
                 classes.append(ParsedClass(
                     weekday=day,

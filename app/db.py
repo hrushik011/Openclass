@@ -72,6 +72,13 @@ CREATE TABLE IF NOT EXISTS google_credentials (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS google_oauth_attempts (
+    state_hash TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    code_verifier TEXT,
+    expires_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS class_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timetable_id INTEGER,
@@ -354,11 +361,11 @@ def seed_default_data(db: sqlite3.Connection):
             """INSERT INTO class_sessions (
                 class_date, weekday, start_time, end_time, subject, batch,
                 faculty_name, faculty_id, duration_minutes, reminder_minutes, status,
-                google_meet_space_id, google_meet_url, created_at, updated_at
+                created_at, updated_at
             ) VALUES (
                 ?, 'Thursday', '10:00', '11:00', 'Data Structures', 'Batch 2',
                 'Professor Iyer', 2, 60, 15, 'scheduled',
-                'spaces/ds-cs2a-lecture08', 'https://meet.google.com/dks-pqnr-kty', ?, ?
+                ?, ?
             )""",
             (today_str, stamp, stamp)
         )
@@ -366,11 +373,11 @@ def seed_default_data(db: sqlite3.Connection):
             """INSERT INTO class_sessions (
                 class_date, weekday, start_time, end_time, subject, batch,
                 faculty_name, faculty_id, duration_minutes, reminder_minutes, status,
-                google_meet_space_id, google_meet_url, created_at, updated_at
+                created_at, updated_at
             ) VALUES (
                 ?, 'Thursday', '13:30', '14:30', 'Study group review', 'Batch 2',
                 'Priya Menon', 1, 60, 15, 'scheduled',
-                'spaces/cs2a-study-group', 'https://meet.google.com/xuv-mbna-rtz', ?, ?
+                ?, ?
             )""",
             (today_str, stamp, stamp)
         )
@@ -378,11 +385,11 @@ def seed_default_data(db: sqlite3.Connection):
             """INSERT INTO class_sessions (
                 class_date, weekday, start_time, end_time, subject, batch,
                 faculty_name, faculty_id, duration_minutes, reminder_minutes, status,
-                google_meet_space_id, google_meet_url, created_at, updated_at
+                created_at, updated_at
             ) VALUES (
                 ?, 'Thursday', '16:00', '17:00', 'Database Systems', 'Batch 2',
                 'Dr. Nandita Bose', 3, 60, 15, 'scheduled',
-                'spaces/cs2a-db-systems', 'https://meet.google.com/qwa-bgtc-vfr', ?, ?
+                ?, ?
             )""",
             (today_str, stamp, stamp)
         )
@@ -463,6 +470,8 @@ def initialize():
         _add_column_if_missing(db, "faculty", "phone", "TEXT")
         _add_column_if_missing(db, "class_sessions", "google_meet_space_id", "TEXT")
         _add_column_if_missing(db, "class_sessions", "google_meet_url", "TEXT")
+        # The link faculty paste in. google_meet_* above only holds links older versions made up.
+        _add_column_if_missing(db, "class_sessions", "meeting_url", "TEXT")
         _add_column_if_missing(db, "class_sessions", "faculty_id", "INTEGER")
         _add_column_if_missing(db, "class_sessions", "is_conducted", "INTEGER DEFAULT 0")
         _add_column_if_missing(db, "class_sessions", "start_reminder_sent", "INTEGER NOT NULL DEFAULT 0")
